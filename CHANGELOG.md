@@ -7,6 +7,28 @@ Get the latest zip from
 [releases/latest/download/calctree.zip](https://github.com/calctree/calctree-skills/releases/latest/download/calctree.zip).
 In Claude Code, run `/plugin marketplace update calctree`.
 
+## 1.2.0
+
+Three additions to the authoring guidance, each from a mistake made in a live session.
+
+- **API shapes that bite.** A new section on eight schema details that each cost a wrong
+  answer and that introspection does not warn you about: `workspaceMembers2` returns
+  `{count, members}` rather than a list, `pageTree` exposes `tree` while `pageSubtree`
+  exposes `rootNode`, `deletePage` and `restorePage` take `id` not `pageId`,
+  `createOrUpdateCalculation` writes no body node so statements made that way are
+  invisible, the connection engine formula needs `inputs`, `script` and `scope`, the
+  Python sandbox blocks `globals()`, `TemplateSource` includes `builtin` which writes to
+  every user's library, and TrafficLights creates an empty-formula statement that
+  collides with the same name defined in a block.
+- **Never hard-wrap prose in MDX.** A single newline inside a paragraph survives import as
+  a literal break, so source wrapped at 80 or 100 characters reaches the page broken
+  mid-sentence. Section 5 now carries the rule, its scope, and an unwrap helper for MDX
+  generated from files that may already be wrapped.
+- **Reading the page tree.** `pageSubtree`'s `rootNode` returns soft-deleted pages just as
+  `pages()` does, with no `deletedAt` on nodes and no `title` on children, so neither
+  liveness nor names can be read from the tree JSON. Adds the batched `page` plus
+  `deletedAt` filter recipe.
+
 ## 1.1.0
 
 Brings the skill's authoring rules in line with the CalcTree in-app AI, and adds live
