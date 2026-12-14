@@ -710,13 +710,30 @@ class Cli(unittest.TestCase):
         self.assertIn("WAS applied", err)
         self.assertIn("Do not resend", err)
 
-    def test_a_reference_shown_as_code_is_not_counted(self):
-        for mdx in ('Write `<PageReference templateId="t1" />` to embed a page.',
-                    'Example:\n\n```mdx\n<PageReference templateId="t1" />\n```'):
-            g = FakeGraph(reads=[read_of(blk("a", "A"))],
-                          edits=[{**OK, "blockIds": ["n1"]}])
-            code, _, err = self.cli(g, "insert-block", WS, PAGE, "end", "-", stdin=mdx)
-            self.assertEqual(code, 0, err)
+    def insert_exit(self, mdx):
+        g = FakeGraph(reads=[read_of(blk("a", "A"))], edits=[{**OK, "blockIds": ["n1"]}])
+        return self.cli(g, "insert-block", WS, PAGE, "end", "-", stdin=mdx)[0]
+
+    def test_blocks_shown_as_code_are_not_counted(self):
+        ref, calc = '<PageReference templateId="t1" />', '<Assignment name="L" formula="L = 8 m" />'
+        for tag in (ref, calc):
+            for mdx in (f"Write `{tag}` to embed it.",
+                        f"Write ``{tag}`` to embed it.",
+                        f"Write `` ` {tag} `` here.",
+                        f"Example:\n\n```mdx\n{tag}\n```",
+                        f"Example:\n\n~~~\n{tag}\n~~~",
+                        f"Example:\n\n````\n```\n{tag}\n````",
+                        f"Unclosed:\n\n```\n{tag}"):
+                self.assertEqual(self.insert_exit(mdx), 0, mdx)
+
+    def test_a_real_block_beside_code_still_counts(self):
+        ref = '<PageReference templateId="t1" />'
+        for mdx in (f"A stray ` backtick. {ref}",
+                    f"Inline `x = 1` then\n\n{ref}",
+                    f"```\ncode\n```\n\n{ref}",
+                    f"Mid-line ``` is no fence. {ref}",
+                    '<Python name="P">\n```\nx = 1\n```\n</Python>'):
+            self.assertEqual(self.insert_exit(mdx), 1, mdx)
 
     def test_a_conflict_prints_the_fresh_blocks(self):
         g = FakeGraph(reads=[read_of(blk("a", "A", fp="f1")), read_of(blk("a", "A", fp="f2"))],

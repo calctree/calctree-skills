@@ -1067,8 +1067,44 @@ _BLOCK_RE = re.compile(
 )
 _NAME_RE = re.compile(r'\bname\s*=\s*"([^"]*)"')
 _PAGE_REFERENCE_RE = re.compile(r"<PageReference\b")
-# Code shown as text: a tag inside it is prose, not a block.
-_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)|`[^`\n]*`")
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_BACKTICKS_RE = re.compile(r"`+")
+
+
+def _strip_code(mdx: str) -> str:
+    """The MDX with its code shown as text removed, by CommonMark's rules: a fence is a
+    line opening with three or more ` or ~ and runs to a closing fence of the same
+    character at least as long (or to the end); a code span opens with a run of
+    backticks and closes at the next run of the same length, and a run with no closer
+    is literal text. A tag inside code is prose, not a block. The fenced source inside
+    a calculation block goes too; its tag stays, so it still counts."""
+    kept, fence = [], ""
+    for line in mdx.splitlines(keepends=True):
+        m = _FENCE_RE.match(line)
+        if fence:
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence)
+                    and not line[m.end():].strip()):
+                fence = ""
+            continue
+        if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
+            fence = m.group(1)
+            continue
+        kept.append(line)
+    text = "".join(kept)
+    runs = list(_BACKTICKS_RE.finditer(text))
+    out, pos, i = [], 0, 0
+    while i < len(runs):
+        opener = runs[i]
+        closer = next((j for j in range(i + 1, len(runs))
+                       if len(runs[j].group()) == len(opener.group())), None)
+        if closer is None:
+            i += 1
+            continue
+        out.append(text[pos:opener.start()])
+        pos, i = runs[closer].end(), closer + 1
+    out.append(text[pos:])
+    return "".join(out)
+
 _ATTR_FORMULA_RE = re.compile(r"""\bformula\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _FENCED_RE = re.compile(r"```[a-z]*\n([\s\S]*?)```")
 _ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=(?!=)")
@@ -1358,9 +1394,8 @@ def _expected_statements(operations: list[dict]) -> int:
     n = 0
     for op in operations:
         body = op[_op_kind(op)]
-        mdx = body.get("content") or body.get("newMdx") or ""
-        n += (len(parse_mdx_blocks(mdx))
-              + len(_PAGE_REFERENCE_RE.findall(_CODE_RE.sub("", mdx))))
+        mdx = _strip_code(body.get("content") or body.get("newMdx") or "")
+        n += len(parse_mdx_blocks(mdx)) + len(_PAGE_REFERENCE_RE.findall(mdx))
     return n
 
 
