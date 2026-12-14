@@ -30,7 +30,7 @@
     "MathJS variables with units arrive in Python as ct.quantity() objects already: do not wrap them again. Create new ones with ct.quantity('100 kN'), convert with .to('unit'), and read the number with .magnitude (a property, not a method)",
     "Never put an offset unit (degC, degF) in scope on a page with a Python cell: it fails the whole cell with 'Ambiguous operation with offset unit'",
     "Deleting a page is a soft delete: trashed pages still return from the pages query",
-    "In-place content edits cannot remove or reorder body nodes, and leave old statements behind so variables end up defined twice and the page nulls out. To replace content, delete the page and re-create it",
+    "To change an existing page, read it with pageBlocks and edit single blocks by id with editPageBlocks (replaceText, replaceBlock, deleteBlock, moveBlock, insertContent), passing back the fingerprint the read returned. Never delete and re-create a page to change it: that loses its id, links and comments",
     "Page URLs follow the format https://app.calctree.com/edit/{workspaceId}/{pageId}",
     "insertMDXContent now sets statement titles from the MDX name attribute automatically (fixed 2026-08-24). No separate title pass is needed"
   ]

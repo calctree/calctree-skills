@@ -70,7 +70,12 @@ and how to interpret the results.
   python3 scripts/calctree_api.py execute <workspaceId> <pageId> span="10 m" load="50 kN / m"
   python3 scripts/calctree_api.py build <workspaceId> "Beam check" page.mdx
   python3 scripts/calctree_api.py context <workspaceId> <pageId>
+  python3 scripts/calctree_api.py blocks <workspaceId> <pageId>      # read as blocks, to edit
+  python3 scripts/calctree_api.py replace-text <workspaceId> <pageId> <blockId> "8 m" "9 m"
   ```
+
+  It talks to production unless `CALCTREE_GRAPH_URL` (and `CALCTREE_APP_URL`, for page
+  links) point it elsewhere, and prints the GraphQL URL it uses to stderr.
 
 - **`examples/smoke_two_page.py`** *(optional)* — end-to-end test that creates two linked
   pages. Run it to confirm your key and endpoint work:
@@ -1001,8 +1006,9 @@ not visible to this workspace, one with no source page, one never published, or 
 that does not exist. Then read the page with the `calculation` query. The reference's
 statement has engine `calcSource`. Check that the `codeTitle.*` values downstream are not
 null. Never edit a `calcSource` statement's JSON formula with `createOrUpdateCalculation`.
-To change a reference's inputs, rebuild the page (§ 14). A second tag added alongside the
-first leaves both live.
+To change a reference's inputs, replace the reference block by id (§ 16): read the page
+with `blocks`, then `replace-block` that block with the new `PageReference` MDX. Do not
+add a second tag alongside the first: that leaves both live.
 
 ### Structuring a library of calculations
 
@@ -1101,27 +1107,32 @@ Rules:
 
 The full sequence for programmatically creating a set of interconnected calculation pages:
 
-1. **Delete** any existing pages (tolerates already-deleted pages).
-2. **Create** each page with `create_page_in_tree`. Optionally set units with `updatePage`.
+1. **Find** the pages an earlier run made (the manifest). A page that exists is changed by
+   editing its blocks by id (§ 16), never deleted and re-created.
+2. **Create** each page that does not exist yet with `create_page_in_tree`. Optionally set units with `updatePage`.
 3. **Upload CSV datasets** to each page that needs them.
 4. **Wait 60 seconds** for dataset processing.
-5. **Insert MDX** with `insertMDXContent`. Titles are set automatically from the MDX
-   `name` attribute.
+5. **Insert MDX** with `insertMDXContent` into the pages created in step 2 only. Titles are
+   set automatically from the MDX `name` attribute. Inserting into a page that already has
+   its content would duplicate it; change those pages with block edits (§ 16).
 6. **Verify** that `statementsCreated` in the response matches expectations, and read back
    via the calculation query to confirm values are non-null.
 
 Short delays (300–500 ms) between API calls prevent rate limiting. The manifest (a JSON file
-mapping slugs to page IDs and URLs) should be updated after each run so re-runs can
-delete-and-recreate cleanly.
+mapping slugs to page IDs and URLs) should be updated after each run. A re-run that changes
+pages it already made should edit their blocks by id (section 16) rather than delete and
+re-create them, so their ids, links and comments survive.
 
 ## 14. Gotchas worth knowing before you start
 
 - Deleting a page is a **soft** delete. Trashed pages still come back from the pages query
   and accumulate, which slows workspace sync.
-- In-place content edits can append and update but **cannot remove or reorder** body nodes,
-  and updating content leaves the old statements in the calculation, so every variable ends
-  up defined twice and the page nulls out. To genuinely replace a page's content, delete the
-  page and re-create it.
+- **To change an existing page, edit its blocks by id** (section 16): read it with
+  `pageBlocks`, then `editPageBlocks` replaces, deletes, moves or inserts single blocks and
+  marks the statements of removed blocks deleted. Do not delete and re-create the page: that
+  loses its id, its links and its comments. Do not use `insertMDXContent` to change content
+  either: it only inserts, so the old blocks and their statements stay, every variable ends
+  up defined twice, and the page nulls out.
 - Do not rely on visibility flags to hide a block. Identical MDX has imported hidden on some
   pages and visible on others.
 - A traffic light must sit one hop from the block that computes its input. A chip whose
@@ -1265,3 +1276,129 @@ computes its input:
 drift_check   (multiline_mathjs)  util = M_max / M_cap
 within_limits (mathjs)            within_limits = smallerEq(util, 1)
 ```
+
+## 16. Editing a page by block id
+
+To change a page that already exists, **edit its blocks by id. Do not delete the page and
+build it again**: that loses the page id, every link and reference to it, and its comments.
+Two calls do it: `pageBlocks` reads the page as blocks, and `editPageBlocks` edits blocks by
+id, all or nothing. The GraphQL documents are in `REFERENCE.md` under "Block edits".
+
+### Read the page as blocks
+
+```bash
+python3 scripts/calctree_api.py blocks <workspaceId> <pageId>          # readable listing
+python3 scripts/calctree_api.py blocks <workspaceId> <pageId> --json   # for a program
+```
+
+Each top-level block comes back with its `id`, `type` (`p`, `h1`, `toggle`, `multi_mathjs`, ...),
+its MDX, and a `fingerprint`. The read's `warnings` say what it could not do.
+
+- **`mdx: null` means the block is unreadable** (an image, a type with no MDX form, a
+  statement the server could not find). The listing marks it `UNREADABLE`. **Never write
+  it back and never replace it with MDX**: you cannot see what you would discard. Move it
+  or delete it by id, which keeps or drops it whole. `replace-block` refuses such a block.
+- **`id: null`**: the block has no id and cannot be edited by id. A warning names it.
+- **The fingerprint is opaque.** Send back exactly what the read returned. Never compute
+  one. It changes with any change to the block, a new comment included.
+- Calculation blocks come back with their formulas here, unlike `pageMDX`. Still verify
+  computed values with the `calculation` query (section 6), not by reading MDX.
+
+### Edit one block
+
+The shorthands each read the page first and send the fingerprints they read:
+
+```bash
+python3 scripts/calctree_api.py replace-text  <ws> <page> <blockId> "8 m" "9 m"
+python3 scripts/calctree_api.py replace-block <ws> <page> <blockId> new.mdx
+python3 scripts/calctree_api.py delete-block  <ws> <page> <blockId>
+python3 scripts/calctree_api.py move-block    <ws> <page> <blockId> after <anchorBlockId>
+python3 scripts/calctree_api.py insert-block  <ws> <page> after <anchorBlockId> new.mdx
+python3 scripts/calctree_api.py insert-block  <ws> <page> end new.mdx
+python3 scripts/calctree_api.py edit          <ws> <page> ops.json   # several ops, one request
+```
+
+`ops.json` is a list of operations in the mutation's own shape, applied in order:
+
+```json
+[{"replaceText": {"blockId": "b1", "original": "8 m", "replacement": "9 m"}},
+ {"insertContent": {"position": "after", "anchorBlockId": "b1", "content": "New paragraph."}}]
+```
+
+From Python: `read = page_blocks(ws, page)`, then `edit_page_blocks(ws, page, ops, read)`.
+Pass the read your edit was based on: missing fingerprints are filled from it, and only
+with it can a CONFLICT be retried. A fingerprint you set yourself is sent unchanged.
+
+**Pick the smallest operation.** `replaceText` changes text inside a block and keeps its
+id, its other text and its comments: use it for a changed number, word or sentence.
+`replaceBlock` gives the new blocks new ids and drops the old block's comments: use it only
+when the block's structure changes. `moveBlock` keeps id and content. `deleteBlock` removes
+the block and everything in it.
+
+Check the result as you would an insert: `statementsCreated` against the calculation
+blocks you sent, `warnings` (comments removed with a block appear there), and
+`statementsDeleted` for the statements of removed blocks. Settle two seconds, then read the
+`calculation` query to verify values. The CLI exits 1 when calculation blocks or page
+references created no statement, but that edit **was applied**: its `blockIds` are printed.
+Do not resend it; fix the blocks by id. The count reads the raw MDX, so a tag shown only
+as a code example also counts and can give this warning for nothing; the server's
+`warnings` name any reference it really skipped.
+
+A shorthand's fingerprint guards only the moment between its own read and its write. If you
+wrote the new MDX from an earlier read, pass that read's fingerprint: use `edit` with
+`"fingerprint"` set, or `edit_page_blocks(..., read)` with that earlier read.
+
+Every target and anchor must have a fingerprint, from the read or set by you. **The skill
+refuses to send an op that has none** (`ValueError`, exit 2, nothing written): with no
+fingerprint nothing stops the edit from overwriting a change or a comment it has not
+seen. It also refuses a `replaceBlock` whose target read as unreadable, on every path.
+
+### When an edit fails
+
+A refusal carries `extensions.code`. The helper raises `BlockEditError` with `code`,
+`outcome` (`refused`, or `unknown`), `operation_index`, `statements_created`, `block_ids`,
+the page read again (`blocks`) where it made one, and the minted ids it found
+(`present_ids`, `absent_ids`, `unchecked_ids`).
+
+| Code | What it means | What the skill does | Your next step |
+|---|---|---|---|
+| `NOT_FOUND` | The page is not in this workspace, or does not exist. | Page unchanged. Raises, no retry. | Check the workspace and page ids. Do not create a new page in its place. |
+| `BLOCK_NOT_FOUND` | A `blockId` or `anchorBlockId` is not on the page. | Page unchanged. Raises, no retry. | Read the blocks again: the block was deleted or replaced (a replace gives new ids). Find its successor by content, then edit that id. |
+| `BLOCK_AMBIGUOUS` | Two blocks share that id. | Page unchanged. Raises, no retry. | Do not edit that block by id. Tell the user; the read's `warnings` name the duplicate. |
+| `CONFLICT` | A fingerprint no longer matches (someone edited or commented on the block), or the page changed during the edit. | Always reads the page again. Retries **once** with the fresh fingerprints, and only when every op is `replaceText`, `moveBlock` or `insertContent`, the refusal's `statementsCreated` is 0, and every target's and anchor's MDX is non-null and unchanged. `replaceBlock` and `deleteBlock` are **never** retried: the change may be a new comment, which a replace or delete would remove. Never a second retry. | Compare the fresh blocks on the error with what you meant to change. MDX unchanged but fingerprint changed means a comment or a property changed: ask the user before replacing or deleting that block. MDX changed: rebuild your edit from the fresh MDX. If the re-read failed, the page is unchanged: read it yourself before any edit. |
+| `INVALID_OPERATION` | Operation `operationIndex` cannot be done as asked (bad position, `original` not found exactly once, `original` touching an equation or mention, an op with no or several kinds). | Page unchanged. Raises with `operation_index`, no retry. | Fix that operation. For `replaceText`, quote a longer `original` that occurs once, or use `replaceBlock`. |
+| `WRITE_FAILED` | The edit was sent but not confirmed: it may or may not have applied. | **Never retried.** Reads the page once and reports which minted `blockIds` are on it (`present_ids`, `absent_ids`, `unchecked_ids`). The edit is all or nothing, so one id present means it applied, and the ids not listed sit inside a container (not checked). Ids are reported absent only when none is on the page and every op puts its first new block at the top level. If the read fails, the outcome is unknown and every id is "not checked". | Look at the fresh blocks before doing anything. Minted ids present: the edit applied. Absent, and the targets unchanged: it did not, and you may send it again yourself. Not checked: read the page yourself first. |
+| Transport failure (timeout, dropped connection, HTTP 5xx, a body that is not JSON) | No answer came back, so whether the edit applied is unknown. `code` is `TRANSPORT` only when no readable GraphQL errors came back (an `errors` field that is not a list counts as unreadable): a 5xx that carries them keeps their code (a `WRITE_FAILED` on a 500 is a `WRITE_FAILED`). | Same as `WRITE_FAILED`: one re-read, no second write. No minted ids are known. | Check the targets in the fresh blocks (does the text already read the new way, is the inserted block there?) before you send anything again. If the re-read failed too, read the page yourself first. |
+
+"Page unchanged" is about the page, not the calculations: a refusal can still carry
+`statementsCreated` > 0, statements made before the edit was refused. Check it before you
+resend an op that holds calculation blocks.
+
+Any other error from `editPageBlocks` (for example a bare `"Unexpected error."`, which is
+also what a bad key looks like, an answer with neither data nor errors, or a result
+without its `blockIds` and statement counts) is treated as
+an unknown outcome too: one re-read, no second write. A schema validation error (`GRAPHQL_VALIDATION_FAILED`) is refused before it
+runs, so the page is unchanged.
+
+### Known limits
+
+- **Indent is not in the read.** A block held in a toggle, and a nested list item, are
+  listed as blocks of their own with no marker of what holds them, and their indent is not
+  part of their MDX. Replacing one with `replaceBlock` can lose that indent and take it out
+  of its toggle or list. Prefer `replaceText` for these blocks: it keeps the block and its
+  indent.
+- **Replacing a toggle with toggle MDX drops its children**: the blocks it held are not
+  kept, and an empty root paragraph appears after the toggle. To change a toggle's title,
+  use `replaceText` on the toggle block.
+- **`pageBlocks` lists top-level blocks only**: blocks inside columns are not listed, so they
+  have no fingerprint, and the skill will not edit them by id (it refuses an op with no
+  fingerprint). Move or replace the column block as a whole, or ask the user.
+- **A transport failure carries no minted ids.** The server mints block ids and the edit
+  input has no field for one you choose, so after a timeout the skill cannot list which new
+  blocks are on the page. Check the targets in the fresh read instead.
+- **A new page's first empty paragraph has no id.** `createPageSync` leaves it without one, so
+  it cannot be edited or deleted by id; insert before or after other blocks instead.
+- **A CONFLICT does not say which op conflicted** (no `operationIndex`): compare every target
+  in the fresh read.
+- **Several clients at once**: a fingerprint protects up to the moment the edit reads the
+  page. An edit another client makes after that is merged, not refused.

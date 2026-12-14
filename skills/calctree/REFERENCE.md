@@ -25,6 +25,7 @@ the key before debugging anything else.
 - Templates: `workspaceTemplates`, `pageTemplates`, `workspaceTemplate`, `workspaceTemplateVersion(s)`
 - Cross-page references: live `<PageReference>`, and the `__ct_meta` snapshot
 - In-place edits
+- Block edits: `pageBlocks`, `editPageBlocks`, and the error codes
 
 ## Execute: simpleCalculate
 
@@ -461,7 +462,109 @@ recomputing them.
 
 ## In-place edits
 
-Content edits can append and update but **cannot remove or reorder** body nodes, and
-updating content leaves the old statements in the calculation — so every variable
-ends up defined twice and the page nulls out. To genuinely replace a page's content,
-delete the page and create it again.
+To change a page that exists, **edit its blocks by id** with `pageBlocks` and
+`editPageBlocks` (next section). Do not delete the page and create it again: that loses
+its id, every link and reference to it, and its comments.
+
+Do not change content with `insertMDXContent` either. It only inserts: the old blocks and
+their statements stay, so every variable ends up defined twice and the page nulls out.
+`editPageBlocks` removes and replaces blocks, and marks the statements of removed blocks
+deleted (`statementsDeleted`).
+
+## Block edits
+
+### pageBlocks — the page as blocks, before an edit
+
+```graphql
+query($workspaceId: ID!, $pageId: ID!) {
+  pageBlocks(workspaceId: $workspaceId, pageId: $pageId) {
+    blocks { id type mdx fingerprint }
+    warnings
+  }
+}
+```
+
+```json
+{"data": {"pageBlocks": {
+  "blocks": [
+    {"id": "aB3…", "type": "h1", "mdx": "# Beam check", "fingerprint": "9f2c…"},
+    {"id": "Qx7…", "type": "p",  "mdx": "Span 8 m, simply supported.", "fingerprint": "41d0…"},
+    {"id": "Lm2…", "type": "img", "mdx": null, "fingerprint": "c3a9…"}
+  ],
+  "warnings": ["…the block at 2 (img) has no MDX…"]}}}
+```
+
+- Every **top-level** block, in order, empty ones included. Blocks inside columns are not
+  listed. A toggle's MDX is its title only; the blocks it holds follow it as blocks of
+  their own, and their indent (like a nested list item's) is not in the read.
+- `pageBlocks` is `null` when the page is not in the workspace.
+- `mdx: null`: the block cannot be written whole (a warning says why). It is
+  **unreadable**: never write it back, and never replace it with MDX. Move or delete it by
+  id.
+- `id: null`: the block has no id (a warning says so). It cannot be edited by id.
+- `fingerprint`: SHA-256 (hex) of the block as the page holds it, comments included. Treat
+  it as opaque and send it back unchanged. It does not cover the statements a block uses.
+
+### editPageBlocks — edit blocks by id, all or nothing
+
+```graphql
+mutation($workspaceId: ID!, $pageId: ID!, $operations: [BlockEditOperationInput!]!) {
+  editPageBlocks(workspaceId: $workspaceId, pageId: $pageId, operations: $operations) {
+    blockIds
+    statementsCreated
+    statementsDeleted
+    warnings
+  }
+}
+```
+
+```json
+{"workspaceId": "<ws>", "pageId": "<pageId>", "operations": [
+  {"replaceText": {"blockId": "Qx7…", "original": "8 m", "replacement": "9 m",
+                   "fingerprint": "41d0…"}},
+  {"insertContent": {"position": "after", "anchorBlockId": "Qx7…",
+                     "content": "Checked to AS 3600.", "anchorFingerprint": "41d0…"}}]}
+```
+
+Each operation sets exactly one of these (at most 100 operations, applied in order, each
+to the page as the earlier ones left it):
+
+| Operation | Fields | Effect |
+|---|---|---|
+| `insertContent` | `position`, `anchorBlockId?`, `content`, `anchorFingerprint?` | Inserts MDX as new blocks. `position` is `before`, `after`, `inside-start`, `inside-end` (with an anchor) or `start`, `end` (of the page, no anchor). Calculation blocks create statements, as `insertMDXContent` does. |
+| `replaceBlock` | `blockId`, `newMdx`, `fingerprint?` | Replaces the block with the blocks the MDX describes. New ids; the old block's comments go. Replacing a toggle with toggle MDX drops the blocks it held. |
+| `deleteBlock` | `blockId`, `fingerprint?` | Removes the block and everything in it. |
+| `moveBlock` | `blockId`, `anchorBlockId`, `position`, `fingerprint?`, `anchorFingerprint?` | Moves the block, keeping its id and content. `position` as for an anchored insert. |
+| `replaceText` | `blockId`, `original`, `replacement`, `fingerprint?` | Replaces text inside one block. `original` must occur exactly once in the block's text and must not touch an equation, mention, link or reference. The block keeps its id and its comments. |
+
+Every fingerprint is optional in the schema. **Always send the one `pageBlocks` returned**:
+without it a concurrent edit or a new comment is overwritten silently. The Python helper
+refuses to send an op whose target or anchor has none. The result's
+`blockIds` are the ids of the blocks inserted or created by a replace, in request order.
+`warnings` lists what the edit skipped or did besides, such as comments removed with a
+block. Check `statementsCreated` against the calculation blocks you sent, as for
+`insertMDXContent`.
+
+### Error codes
+
+A refusal is a GraphQL error with `extensions.code`, and every refusal carries
+`extensions.statementsCreated`. All but `WRITE_FAILED` are decided before anything is
+written.
+
+```json
+{"errors": [{"message": "…", "extensions": {"code": "WRITE_FAILED",
+  "statementsCreated": 0, "blockIds": ["n1…"]}}], "data": null}
+```
+
+| Code | Meaning | Retry? |
+|---|---|---|
+| `NOT_FOUND` | The page is not in this workspace. | No. |
+| `BLOCK_NOT_FOUND` | A `blockId` or `anchorBlockId` is not on the page. | No: read again and find the block. |
+| `BLOCK_AMBIGUOUS` | Two blocks share the id. | No. |
+| `CONFLICT` | A fingerprint no longer matches, or the page changed during the edit. | Read again first. Only `replaceText`, `moveBlock` and `insertContent` may be resent, once, and only when the target's and anchor's MDX is unchanged and `statementsCreated` was 0. Never resend `replaceBlock` or `deleteBlock` without asking: the change may be a new comment. |
+| `INVALID_OPERATION` | Operation `extensions.operationIndex` cannot be done as asked. | No: fix that operation. |
+| `WRITE_FAILED` | Sent but not confirmed: the outcome is unknown. `extensions.blockIds` holds the ids the edit minted. | **Never blindly.** Read the page again and look for those ids and for the change first. The edit is all or nothing, and `pageBlocks` lists top-level blocks only: one id found means it applied, and an id not found may sit inside a container. |
+
+A timeout, dropped connection or HTTP 5xx with no GraphQL errors is the same as
+`WRITE_FAILED` with no ids: read the page before sending anything again. An error may come
+with an HTTP 4xx or 5xx status and still carry this JSON body; read the body.
