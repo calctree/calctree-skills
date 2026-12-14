@@ -1,0 +1,13 @@
+# Re-run at skill head 3fa7ff0: Samantha accepts the API key on the edit path
+$ calctree_api.py delete-block $WS $PAGE no-such-block        # refused locally: no fingerprint, nothing sent
+graph: http://localhost:3898/graphql
+error: operation 0 (deleteBlock): no fingerprint for block no-such-block (not among the top-level blocks of the read). The skill does not send an edit without a fingerprint. pageBlocks lists top-level blocks only, so a block inside columns cannot be edited by id yet.
+exit=2
+$ echo [{"deleteBlock":{"blockId":"no-such-block","fingerprint":"000…0"}}] | calctree_api.py edit $WS $PAGE -   # reaches editPageBlocks; ids resolve inside the Samantha session
+graph: http://localhost:3898/graphql
+error: GraphQL: Operation 0: no block with id "no-such-block"
+code=BLOCK_NOT_FOUND outcome=refused retried=False operationIndex=0 statementsCreated=0
+exit=1
+$ CALCTREE_API_KEY=<a wrong 64-hex key> (same edit)   # negative control
+graph: http://localhost:3898/graphql
+error: GraphQL: Auth failed: 401 : Unauthorized (rudi)

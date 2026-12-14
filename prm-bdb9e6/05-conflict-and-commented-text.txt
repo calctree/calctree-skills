@@ -1,0 +1,41 @@
+--- 4. CONFLICT: replaceBlock with the fingerprint from step 1 (stale since step 2) ---
+$ echo [{"replaceBlock":{"blockId":"ZUUG7oR1-b","newMdx":"Span 10 m.","fingerprint":"7f8f96d5...(step 1)"}}] | calctree_api.py edit $WS 6d8dcb60-0f7a-46f9-a699-4adb738af040 -
+graph: http://localhost:3898/graphql
+error: GraphQL: Operation 0: block "ZUUG7oR1-b" changed since it was read; read it again. Not retried: replaceBlock is never retried automatically: the fingerprint covers comments, and a new comment would be lost. The fresh blocks are on this error.
+code=CONFLICT outcome=refused retried=False operationIndex=None statementsCreated=0
+page as read after the failure:
+[0] Ccq4R9VAi_  h1  fp=cc9df2bcc3bab43cdf99e30b363fac64a6e32645a35b0f7f2eab0c04a63768b5
+    | # Beam check
+[1] 3XdY2aL6xh  p  fp=88c84e07f2f0f0e3ab878eb6c1442661519d13c2c06839c75ab5b55b3e8be8bb
+    | This page checks a simply supported steel beam under a uniform load.
+[2] ZUUG7oR1-b  p  fp=50c2b60eb79b5d0eb543690f9298c6b0f9aa177b8bab44a8cd7359d1ce7787d3
+    | The span is <comment>8 m</comment>, simply supported, carrying 50 kN/m.
+[3] tZnJGrzWPy  p  fp=93bb4dbcb5036d05034ba5d0385c43bb93c567516951eb67169b23eda4a94d2f
+    | The beam is a 410UB54 in grade 300 steel.
+[4] (no id: cannot be edited by id)  p  fp=cae8a1bb3df4d672baa9d47ed73da8541c3310bc93da2a4ae7c25b80bc7c815e
+    | ​
+5 block(s)
+WARNING: 1 block has no id.
+exit=1
+
+--- 5. replace-text on the commented text itself ---
+$ calctree_api.py replace-text $WS 6d8dcb60-0f7a-46f9-a699-4adb738af040 ZUUG7oR1-b "8 m" "9 m"
+graph: http://localhost:3898/graphql
+blockIds=[] statementsCreated=0 statementsDeleted=0 retried=False
+exit=0
+
+--- 6. blocks again ---
+graph: http://localhost:3898/graphql
+page 6d8dcb60-0f7a-46f9-a699-4adb738af040  http://localhost:3896/edit/<ws>/6d8dcb60-0f7a-46f9-a699-4adb738af040
+[0] Ccq4R9VAi_  h1  fp=cc9df2bcc3bab43cdf99e30b363fac64a6e32645a35b0f7f2eab0c04a63768b5
+    | # Beam check
+[1] 3XdY2aL6xh  p  fp=88c84e07f2f0f0e3ab878eb6c1442661519d13c2c06839c75ab5b55b3e8be8bb
+    | This page checks a simply supported steel beam under a uniform load.
+[2] ZUUG7oR1-b  p  fp=2ef296953e8ac3875c6ed4ed7cf3ff0080c19b8ac29f4d657f5f3058301471aa
+    | The span is <comment>9 m</comment>, simply supported, carrying 50 kN/m.
+[3] tZnJGrzWPy  p  fp=93bb4dbcb5036d05034ba5d0385c43bb93c567516951eb67169b23eda4a94d2f
+    | The beam is a 410UB54 in grade 300 steel.
+[4] (no id: cannot be edited by id)  p  fp=cae8a1bb3df4d672baa9d47ed73da8541c3310bc93da2a4ae7c25b80bc7c815e
+    | ​
+5 block(s)
+WARNING: 1 block has no id.

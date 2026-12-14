@@ -1,0 +1,19 @@
+# Samantha accepts the API key (diagnose item e), with no write
+$ python3 calctree_api.py blocks $WS $PAGE      # pageBlocks opens the doc in Samantha with the key
+graph: http://localhost:3898/graphql
+page 6d8dcb60-0f7a-46f9-a699-4adb738af040  http://localhost:3896/edit/<ws>/6d8dcb60-0f7a-46f9-a699-4adb738af040
+[0] (no id: cannot be edited by id)  p  fp=cae8a1bb3df4d672baa9d47ed73da8541c3310bc93da2a4ae7c25b80bc7c815e
+    | ​
+1 block(s)
+WARNING: 1 block has no id.
+$ python3 calctree_api.py delete-block $WS $PAGE no-such-block   # editPageBlocks: ids resolve inside the Samantha session
+graph: http://localhost:3898/graphql
+note: block no-such-block is not among the top-level blocks read, so it is sent with no fingerprint (no conflict guard)
+error: GraphQL: Operation 0: no block with id "no-such-block"
+code=BLOCK_NOT_FOUND outcome=refused retried=False operationIndex=0 statementsCreated=0
+exit=1
+$ CALCTREE_API_KEY=<a wrong 64-hex key> python3 calctree_api.py delete-block $WS $PAGE no-such-block   # negative control
+graph: http://localhost:3898/graphql
+error: GraphQL: Auth failed: 401 : Unauthorized (rudi)
+exit=1
+$ docker logs --since 2026-12-14T11:44:54Z prmbdb9e6-samantha | grep -i -E 'reject|unauthor|not found|error|connect'

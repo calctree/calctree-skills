@@ -1,0 +1,12 @@
+$ cat content.mdx
+# Beam check
+
+This page checks a simply supported steel beam under a uniform load.
+
+The span is 8 m, simply supported, carrying 45 kN/m.
+
+The beam is a 410UB54 in grade 300 steel.
+$ python3 calctree_api.py insert-block $WS $PAGE start content.mdx
+graph: http://localhost:3898/graphql
+blockIds=['Ccq4R9VAi_', '3XdY2aL6xh', 'ZUUG7oR1-b', 'tZnJGrzWPy'] statementsCreated=0 statementsDeleted=0 retried=False
+exit=0

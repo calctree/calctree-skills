@@ -1,0 +1,12 @@
+$ docker exec prmbdb9e6-pages printenv HOCUSPOCUS_URL MESH_URL
+ws://prmbdb9e6-samantha:5000
+http://prmbdb9e6-mesh:4000/graphql
+$ docker exec prmbdb9e6-samantha printenv WEBHOOK_URL API_URL
+http://prmbdb9e6-pages:5000/hocuspocus
+http://prmbdb9e6-mesh:4000/graphql
+$ echo $CALCTREE_GRAPH_URL $CALCTREE_APP_URL
+http://localhost:3898/graphql http://localhost:3896
+$ python3 calctree_api.py create $WS "Beam check (block edit demo)"
+graph: http://localhost:3898/graphql
+6d8dcb60-0f7a-46f9-a699-4adb738af040
+http://localhost:3896/edit/<ws>/6d8dcb60-0f7a-46f9-a699-4adb738af040
