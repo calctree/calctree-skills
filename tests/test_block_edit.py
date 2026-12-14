@@ -303,6 +303,17 @@ class Conflict(Base):
         self.assertIsNone(e.blocks)
         self.assertIn("timed out", e.reread_error)
 
+    def test_a_conflict_reread_without_fingerprints_is_never_retried(self):
+        read = read_of(blk("a", "Span 8 m", fp="f1"))
+        ops = [{"replaceText": {"blockId": "a", "original": "8 m", "replacement": "9 m"}}]
+        for fp in (None, ""):
+            g = FakeGraph(reads=[read_of({**blk("a", "Span 8 m"), "fingerprint": fp})],
+                          edits=[refusal("CONFLICT", statementsCreated=0)])
+            e = self.edit_fails(g, ops, read)
+            self.assertEqual((e.code, e.outcome, e.retried), ("CONFLICT", "refused", False))
+            self.assertIsNotNone(e.reread_error)
+            self.assertEqual(len(g.edit_calls), 1)
+
     def test_write_failed_on_the_retry_is_not_written_again(self):
         read = read_of(blk("a", "A", fp="f1"))
         fresh = read_of(blk("a", "A", fp="f2"))
@@ -391,7 +402,11 @@ class UnknownOutcome(Base):
     def test_a_malformed_reread_never_reports_absent(self):
         read = read_of(blk("a", "A"))
         for bad in ({}, {"blocks": [None]}, {"blocks": ["x"]}, {"blocks": [{"id": 3}]},
-                    {"blocks": [{"type": "p", "mdx": "X", "fingerprint": "f"}]}):
+                    {"blocks": [{"type": "p", "mdx": "X", "fingerprint": "f"}]},
+                    {"blocks": [{"id": "n1", "type": "p", "mdx": "X", "fingerprint": None}]},
+                    {"blocks": [{"id": "n1", "type": "p", "mdx": "X", "fingerprint": ""}]},
+                    {"blocks": [{"id": "n1", "type": "p", "fingerprint": "f"}]},
+                    {"blocks": [{"id": "n1", "type": None, "mdx": "X", "fingerprint": "f"}]}):
             g = FakeGraph(reads=[bad], edits=[refusal("WRITE_FAILED", statementsCreated=0,
                                                       blockIds=["n1"])])
             e = self.edit_fails(g, self.OPS, read)
@@ -425,6 +440,31 @@ class UnknownOutcome(Base):
                                                    "anchorBlockId": "cols",
                                                    "content": "x"}}], read)
         self.assertEqual((e.absent_ids, e.unchecked_ids), ([], ["n1"]))
+
+    def test_a_move_inside_a_container_never_reports_absent(self):
+        # a moves into cols, then the insert lands beside a: nested, though both
+        # references were top-level blocks of the read.
+        read = read_of(blk("a", "A"), blk("cols", "<Columns/>"))
+        ops = [{"moveBlock": {"blockId": "a", "position": "inside-end",
+                              "anchorBlockId": "cols"}},
+               {"insertContent": {"position": "after", "anchorBlockId": "a",
+                                  "content": "X"}}]
+        g = FakeGraph(reads=[read_of(blk("cols", "<Columns/>"))],
+                      edits=[refusal("WRITE_FAILED", statementsCreated=0,
+                                     blockIds=["n1"])])
+        e = self.edit_fails(g, ops, read)
+        self.assertEqual((e.present_ids, e.absent_ids, e.unchecked_ids), ([], [], ["n1"]))
+
+    def test_an_incomplete_result_is_an_unknown_outcome(self):
+        read = read_of(blk("a", "A"))
+        ops = [{"deleteBlock": {"blockId": "a"}}]
+        for answer in ({}, {"blockIds": None, "statementsCreated": 0,
+                            "statementsDeleted": 0},
+                       {"blockIds": [], "statementsCreated": None, "statementsDeleted": 0}):
+            g = FakeGraph(reads=[read], edits=[answer])
+            e = self.edit_fails(g, ops, read)
+            self.assertEqual((e.code, e.outcome), ("UNKNOWN", "unknown"), answer)
+            self.assertEqual((len(g.edit_calls), g.read_calls), (1, 1))
 
     def test_an_error_with_no_edit_code_is_an_unknown_outcome(self):
         g = FakeGraph(reads=[read_of(blk("a", "A"))],
@@ -520,6 +560,33 @@ class Transport(unittest.TestCase):
         err.read = mock.Mock(side_effect=socket.timeout("timed out"))
         with self.assertRaises(ct.TransportError):
             self.call(err)
+
+    def test_an_error_with_a_null_message_is_still_a_graphql_error(self):
+        body = json.dumps({"errors": [{"message": None,
+                                       "extensions": {"code": "WRITE_FAILED"}}]}).encode()
+        with self.assertRaises(ct.GraphQLError) as cm:
+            self.call([FakeResponse(body)])
+        self.assertEqual(cm.exception.code, "WRITE_FAILED")
+
+    def test_errors_that_are_not_a_list_are_a_transport_failure(self):
+        for errors in ({"message": "x"}, "boom", 3):
+            body = json.dumps({"errors": errors}).encode()
+            with self.assertRaises(ct.TransportError):
+                self.call([FakeResponse(body)])
+            with self.assertRaises(ct.TransportError):
+                self.call(http_error(500, body))
+
+    def test_a_malformed_error_after_an_edit_still_rereads_once(self):
+        reread = json.dumps({"data": {"pageBlocks": read_of(blk("a", "A"))}}).encode()
+        for bad in ({"errors": {"message": "x"}}, {"errors": [{"message": None}]}):
+            urlopen = mock.Mock(side_effect=[FakeResponse(json.dumps(bad).encode()),
+                                             FakeResponse(reread)])
+            with mock.patch("urllib.request.urlopen", urlopen):
+                with self.assertRaises(ct.BlockEditError) as cm:
+                    ct.edit_page_blocks(WS, PAGE, [{"deleteBlock": {"blockId": "a"}}],
+                                        read_of(blk("a", "A")))
+            self.assertEqual(cm.exception.outcome, "unknown", bad)
+            self.assertEqual(urlopen.call_count, 2)
 
     def test_a_4xx_without_graphql_errors_is_not_a_transport_failure(self):
         with self.assertRaises(ct.CalcTreeError) as cm:
@@ -618,6 +685,28 @@ class Cli(unittest.TestCase):
         self.assertIn("none were returned", err)
         self.assertIn("read it yourself first", err)
         self.assertEqual(len(g.edit_calls), 1)
+
+    def test_an_op_with_null_inactive_kinds_prints_its_result(self):
+        g = FakeGraph(reads=[read_of(blk("a", "Span 8 m"))], edits=[OK])
+        ops = [{"insertContent": None, "replaceText": {
+            "blockId": "a", "original": "8 m", "replacement": "9 m"}}]
+        code, out, _ = self.cli(g, "edit", WS, PAGE, "-", stdin=json.dumps(ops))
+        self.assertEqual(code, 0)
+        self.assertIn("statementsCreated=0", out)
+
+    def test_an_incomplete_result_exits_nonzero_without_a_crash(self):
+        g = FakeGraph(reads=[read_of(blk("a", "A")), read_of(blk("a", "A"))], edits=[{}])
+        code, _, err = self.cli(g, "delete-block", WS, PAGE, "a")
+        self.assertEqual(code, 1)
+        self.assertIn("outcome=unknown", err)
+
+    def test_a_reference_that_creates_no_statement_fails(self):
+        g = FakeGraph(reads=[read_of(blk("a", "A"))], edits=[{
+            **OK, "blockIds": ["n1"], "warnings": ["PageReference skipped: template t1"]}])
+        code, _, err = self.cli(g, "insert-block", WS, PAGE, "end", "-",
+                                stdin='<PageReference templateId="t1" />')
+        self.assertEqual(code, 1)
+        self.assertIn("no statement was created", err)
 
     def test_a_conflict_prints_the_fresh_blocks(self):
         g = FakeGraph(reads=[read_of(blk("a", "A", fp="f1")), read_of(blk("a", "A", fp="f2"))],

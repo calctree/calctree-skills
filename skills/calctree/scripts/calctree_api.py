@@ -94,9 +94,14 @@ def _auth_headers() -> dict[str, str]:
 GQL_TIMEOUT_S = 90
 
 
-def _graphql_error(errors: list, http_status: int | None = None) -> GraphQLError:
+def _graphql_error(errors: list, http_status: int | None = None) -> CalcTreeError:
+    if not isinstance(errors, list):
+        # Not the GraphQL shape: no code can be read from it, so the outcome is unknown.
+        return TransportError(f"the GraphQL errors are not a list: {errors!r:.200}",
+                              http_status)
     errors = [e if isinstance(e, dict) else {"message": str(e)} for e in errors]
-    msg = "; ".join(e.get("message", "?") for e in errors)
+    msg = "; ".join(str(e.get("message") if e.get("message") is not None else "?")
+                    for e in errors)
     prefix = f"HTTP {http_status}, GraphQL" if http_status else "GraphQL"
     # An invalid or empty API key surfaces as a bare "Unexpected error." with no
     # 401 and no mention of auth, so name the likely cause instead of passing it on.
@@ -476,8 +481,11 @@ def page_blocks(workspace_id: str, page_id: str) -> dict:
     if not isinstance(pb, dict) or not isinstance(pb.get("blocks"), list):
         raise CalcTreeError(f"pageBlocks answered without a block list: {pb!r}")
     for b in pb["blocks"]:
-        if not isinstance(b, dict) or "id" not in b or not isinstance(
-                b["id"], (str, type(None))):
+        if (not isinstance(b, dict) or "id" not in b
+                or not isinstance(b["id"], (str, type(None)))
+                or not isinstance(b.get("type"), str)
+                or "mdx" not in b or not isinstance(b["mdx"], (str, type(None)))
+                or not isinstance(b.get("fingerprint"), str) or not b["fingerprint"]):
             raise CalcTreeError(f"pageBlocks answered with a malformed block: {b!r}")
     return {"blocks": pb["blocks"], "warnings": pb.get("warnings") or []}
 
@@ -634,9 +642,10 @@ def _unknown_outcome(workspace_id: str, page_id: str, operations: list[dict],
     # sit inside a container. The edit is all or nothing: if any minted id is on the
     # page it applied, and the rest are nested. With none present, "absent" is proof
     # only when every op puts its first new block at the top level.
+    # A move inside a container nests its block, and so anything placed beside it.
     could_nest = any(
-        (_op_kind(op) == "insertContent"
-         and str(op["insertContent"].get("position", "")).startswith("inside"))
+        (_op_kind(op) in ("insertContent", "moveBlock")
+         and str(op[_op_kind(op)].get("position", "")).startswith("inside"))
         or any(ref not in known_top for ref, _ in _op_refs(op))
         for op in operations)
     absent, unchecked = ([], missing) if (present or could_nest) else (missing, [])
@@ -652,7 +661,9 @@ def _send_edit(workspace_id: str, page_id: str, operations: list[dict]) -> dict:
     d = gql(EDIT_PAGE_BLOCKS_MUTATION,
             {"workspaceId": workspace_id, "pageId": page_id, "operations": operations})
     result = d.get("editPageBlocks") if isinstance(d, dict) else None
-    if not isinstance(result, dict):
+    if (not isinstance(result, dict) or not isinstance(result.get("blockIds"), list)
+            or not isinstance(result.get("statementsCreated"), int)
+            or not isinstance(result.get("statementsDeleted"), int)):
         raise CalcTreeError(f"editPageBlocks returned {result!r} with no error")
     return result
 
@@ -1055,6 +1066,7 @@ _BLOCK_RE = re.compile(
     rf"<({TITLED_COMPONENTS})\b([\s\S]*?)(?:/>|>([\s\S]*?)</\1>)"
 )
 _NAME_RE = re.compile(r'\bname\s*=\s*"([^"]*)"')
+_PAGE_REFERENCE_RE = re.compile(r"<PageReference\b")
 _ATTR_FORMULA_RE = re.compile(r"""\bformula\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _FENCED_RE = re.compile(r"```[a-z]*\n([\s\S]*?)```")
 _ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=(?!=)")
@@ -1340,10 +1352,12 @@ def _print_blocks(read: dict, mark: dict[str, str] | None = None) -> None:
 
 
 def _expected_statements(operations: list[dict]) -> int:
+    """Named calculation blocks plus page references: each should create statements."""
     n = 0
     for op in operations:
-        body = next(iter(op.values()))
-        n += len(parse_mdx_blocks(body.get("content") or body.get("newMdx") or ""))
+        body = op[_op_kind(op)]
+        mdx = body.get("content") or body.get("newMdx") or ""
+        n += len(parse_mdx_blocks(mdx)) + len(_PAGE_REFERENCE_RE.findall(mdx))
     return n
 
 
@@ -1388,8 +1402,9 @@ def _run_edit(workspace_id: str, page_id: str, operations: list[dict],
         print(f"WARNING: {w}", file=sys.stderr)
     expected = _expected_statements(operations)
     if expected and r["statementsCreated"] == 0:
-        print(f"WARNING: the MDX holds {expected} named calculation block(s) but no "
-              "statement was created: the page will not compute", file=sys.stderr)
+        print(f"WARNING: the MDX holds {expected} named calculation block(s) or page "
+              "reference(s) but no statement was created: the page will not compute",
+              file=sys.stderr)
         return 1
     return 0
 
