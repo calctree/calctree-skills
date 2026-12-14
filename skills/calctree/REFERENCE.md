@@ -538,7 +538,8 @@ to the page as the earlier ones left it):
 | `replaceText` | `blockId`, `original`, `replacement`, `fingerprint?` | Replaces text inside one block. `original` must occur exactly once in the block's text and must not touch an equation, mention, link or reference. The block keeps its id and its comments. |
 
 Every fingerprint is optional in the schema. **Always send the one `pageBlocks` returned**:
-without it a concurrent edit or a new comment is overwritten silently. The result's
+without it a concurrent edit or a new comment is overwritten silently. The Python helper
+refuses to send an op whose target or anchor has none. The result's
 `blockIds` are the ids of the blocks inserted or created by a replace, in request order.
 `warnings` lists what the edit skipped or did besides, such as comments removed with a
 block. Check `statementsCreated` against the calculation blocks you sent, as for
@@ -562,7 +563,7 @@ written.
 | `BLOCK_AMBIGUOUS` | Two blocks share the id. | No. |
 | `CONFLICT` | A fingerprint no longer matches, or the page changed during the edit. | Read again first. Only `replaceText`, `moveBlock` and `insertContent` may be resent, once, and only when the target's and anchor's MDX is unchanged and `statementsCreated` was 0. Never resend `replaceBlock` or `deleteBlock` without asking: the change may be a new comment. |
 | `INVALID_OPERATION` | Operation `extensions.operationIndex` cannot be done as asked. | No: fix that operation. |
-| `WRITE_FAILED` | Sent but not confirmed: the outcome is unknown. `extensions.blockIds` holds the ids the edit minted. | **Never blindly.** Read the page again and look for those ids and for the change first. |
+| `WRITE_FAILED` | Sent but not confirmed: the outcome is unknown. `extensions.blockIds` holds the ids the edit minted. | **Never blindly.** Read the page again and look for those ids and for the change first. The edit is all or nothing, and `pageBlocks` lists top-level blocks only: one id found means it applied, and an id not found may sit inside a container. |
 
 A timeout, dropped connection or HTTP 5xx with no GraphQL errors is the same as
 `WRITE_FAILED` with no ids: read the page before sending anything again. An error may come

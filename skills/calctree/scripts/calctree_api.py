@@ -121,7 +121,12 @@ def gql(query: str, variables: dict, timeout: int = GQL_TIMEOUT_S) -> dict:
     except urllib.error.HTTPError as e:
         # A refusal can arrive with a 4xx or 5xx status and still carry GraphQL
         # errors with their extensions; keep them rather than flattening to text.
-        raw_err = e.read()
+        try:
+            raw_err = e.read()
+        except (socket.timeout, TimeoutError, http.client.HTTPException,
+                ConnectionError, OSError) as read_err:
+            raise TransportError(f"HTTP {e.code} from {GRAPH_URL}, and its body could "
+                                 f"not be read: {read_err}", e.code) from None
         try:
             payload = json.loads(raw_err)
         except (ValueError, TypeError):
@@ -523,6 +528,33 @@ def _with_fingerprints(operations: list[dict], read: dict) -> list[dict]:
     return out
 
 
+def _check_guarded(operations: list[dict], read: dict | None) -> None:
+    """Refuse an op whose target or anchor has no fingerprint, and a replaceBlock
+    whose target read as unreadable. An edit with no fingerprint has nothing to stop
+    it overwriting a change or a comment it has not seen, so it is never sent."""
+    index = _by_id(read or {"blocks": []})
+    for i, op in enumerate(operations):
+        kind = _op_kind(op)
+        body = op[kind]
+        for block_id, field in _op_refs(op):
+            if not body.get(field):
+                n = len(index.get(block_id) or [])
+                where = ("not among the top-level blocks of the read" if n == 0 else
+                         "more than once in the read") if read else "no read was passed"
+                raise ValueError(
+                    f"operation {i} ({kind}): no {field} for block {block_id} ({where}). "
+                    "The skill does not send an edit without a fingerprint. pageBlocks "
+                    "lists top-level blocks only, so a block inside columns cannot be "
+                    "edited by id yet.")
+        if kind == "replaceBlock":
+            found = index.get(body["blockId"]) or []
+            if len(found) == 1 and found[0].get("mdx") is None:
+                raise ValueError(
+                    f"operation {i} (replaceBlock): block {body['blockId']} is unreadable "
+                    "(mdx null): replacing it would discard content you have not seen. "
+                    "Delete it by id if you mean to remove it.")
+
+
 def _retry_ops(operations: list[dict], read: dict | None, fresh: dict,
                statements_created) -> tuple[list[dict] | None, str]:
     """The ops to retry once after a CONFLICT, with fresh fingerprints, or None and
@@ -576,16 +608,18 @@ def _unknown_outcome(workspace_id: str, page_id: str, operations: list[dict],
             unchecked_ids=list(block_ids), retried=retried, errors=errors)
     top = {b["id"] for b in fresh["blocks"] if b.get("id")}
     known_top = top | set(_by_id(read or {"blocks": []}))
-    # A block inserted inside a container (a column) or replacing a nested block is
-    # not a top-level block, so not finding it proves nothing.
-    nested = any(
-        (_op_kind(op) == "insertContent"
-         and str(op["insertContent"].get("position", "")).startswith("inside"))
-        or (_op_kind(op) == "replaceBlock" and op["replaceBlock"]["blockId"] not in known_top)
-        for op in operations)
     present = [i for i in block_ids if i in top]
     missing = [i for i in block_ids if i not in top]
-    absent, unchecked = ([], missing) if nested else (missing, [])
+    # pageBlocks lists top-level blocks only, so a minted id that is not listed may
+    # sit inside a container. The edit is all or nothing: if any minted id is on the
+    # page it applied, and the rest are nested. With none present, "absent" is proof
+    # only when every op puts its first new block at the top level.
+    could_nest = any(
+        (_op_kind(op) == "insertContent"
+         and str(op["insertContent"].get("position", "")).startswith("inside"))
+        or any(ref not in known_top for ref, _ in _op_refs(op))
+        for op in operations)
+    absent, unchecked = ([], missing) if (present or could_nest) else (missing, [])
     return BlockEditError(
         f"{message}. Outcome unknown; the page was read again: minted ids present "
         f"{present}, absent {absent}, not checked {unchecked}. Nothing was resent.",
@@ -597,7 +631,10 @@ def _unknown_outcome(workspace_id: str, page_id: str, operations: list[dict],
 def _send_edit(workspace_id: str, page_id: str, operations: list[dict]) -> dict:
     d = gql(EDIT_PAGE_BLOCKS_MUTATION,
             {"workspaceId": workspace_id, "pageId": page_id, "operations": operations})
-    return d["editPageBlocks"]
+    result = d.get("editPageBlocks") if isinstance(d, dict) else None
+    if not isinstance(result, dict):
+        raise CalcTreeError(f"editPageBlocks returned {result!r} with no error")
+    return result
 
 
 def edit_page_blocks(workspace_id: str, page_id: str, operations: list[dict],
@@ -608,7 +645,9 @@ def edit_page_blocks(workspace_id: str, page_id: str, operations: list[dict],
       {"replaceText": {"blockId": b, "original": "8 m", "replacement": "9 m"}}
     `read` is the page_blocks() result your edit is based on. Pass it: missing
     fingerprints are filled from it (the skill never computes one), and only with it
-    can a CONFLICT be retried. A fingerprint you set yourself is sent unchanged.
+    can a CONFLICT be retried. A fingerprint you set yourself is sent unchanged. An
+    op whose target or anchor has no fingerprint is refused (ValueError) before
+    anything is sent, as is a replaceBlock whose target read as unreadable.
 
     Returns {blockIds, statementsCreated, statementsDeleted, warnings, retried}.
     Raises BlockEditError. What it does per failure:
@@ -617,14 +656,16 @@ def edit_page_blocks(workspace_id: str, page_id: str, operations: list[dict],
         the refusal's statementsCreated is 0, and every target's and anchor's mdx is
         non-null and the same in both reads. Never a second retry. Otherwise the
         fresh read is on the error.
-      WRITE_FAILED, a transport failure (timeout, dropped connection, HTTP 5xx), or
-        an error with no C-edit-api code: the outcome is unknown. Reads the page once,
+      WRITE_FAILED, a transport failure (timeout, dropped connection, HTTP 5xx), an
+        error with no C-edit-api code, or an answer with neither data nor errors: the
+        outcome is unknown. Reads the page once,
         reports which minted ids are on it, and never writes again.
       NOT_FOUND, BLOCK_NOT_FOUND, BLOCK_AMBIGUOUS, INVALID_OPERATION: nothing was
         written; raised as is.
     """
     _validate_ops(operations)
     ops = _with_fingerprints(operations, read) if read else [dict(o) for o in operations]
+    _check_guarded(ops, read)
     retried = False
     while True:
         try:
@@ -671,11 +712,11 @@ def edit_page_blocks(workspace_id: str, page_id: str, operations: list[dict],
                     code=code, outcome="refused", statements_created=created,
                     blocks=fresh, errors=e.errors) from None
             ops, read, retried = retry, fresh, True
-
-
-def _block(read: dict, block_id: str) -> dict | None:
-    found = _by_id(read).get(block_id) or []
-    return found[0] if len(found) == 1 else None
+        except CalcTreeError as e:
+            # No answer the skill recognises (a null result, a body with no errors
+            # and no data): the write may have applied.
+            raise _unknown_outcome(workspace_id, page_id, ops, read, str(e), "UNKNOWN",
+                                   [], None, retried) from None
 
 
 def replace_block(workspace_id: str, page_id: str, block_id: str, new_mdx: str,
@@ -684,11 +725,6 @@ def replace_block(workspace_id: str, page_id: str, block_id: str, new_mdx: str,
     first unless `read` is given. Refuses an unreadable (mdx null) target: you cannot
     know what replacing it would discard. Never retried after a CONFLICT."""
     read = read or page_blocks(workspace_id, page_id)
-    target = _block(read, block_id)
-    if target is not None and target.get("mdx") is None:
-        raise CalcTreeError(
-            f"block {block_id} is unreadable (mdx null): replacing it would discard "
-            "content you have not seen. Delete it by id if you mean to remove it.")
     return edit_page_blocks(workspace_id, page_id,
                             [{"replaceBlock": {"blockId": block_id, "newMdx": new_mdx}}],
                             read)
@@ -1332,18 +1368,6 @@ def _run_edit(workspace_id: str, page_id: str, operations: list[dict],
     return 0
 
 
-def _shorthand_read(workspace_id: str, page_id: str, ids: list[str]) -> dict:
-    read = page_blocks(workspace_id, page_id)
-    index = _by_id(read)
-    for block_id in ids:
-        n = len(index.get(block_id) or [])
-        if n != 1:
-            print(f"note: block {block_id} is {'not' if n == 0 else 'more than once'} "
-                  "among the top-level blocks read, so it is sent with no fingerprint "
-                  "(no conflict guard)", file=sys.stderr)
-    return read
-
-
 def _read_mdx(path: str) -> str:
     return sys.stdin.read() if path == "-" else open(path, encoding="utf-8").read()
 
@@ -1459,34 +1483,26 @@ def main(argv: list[str]) -> int:
             if not isinstance(ops, list):
                 print("ops JSON must be a list of operations", file=sys.stderr)
                 return 2
-            ids = [i for op in ops for i, _ in _op_refs(op)]
-            return _run_edit(args[0], args[1], ops, _shorthand_read(args[0], args[1], ids))
+            return _run_edit(args[0], args[1], ops, page_blocks(args[0], args[1]))
         elif cmd == "replace-block":
             ws, pid, bid = args[0], args[1], args[2]
             mdx = _read_mdx(args[3])
-            read = _shorthand_read(ws, pid, [bid])
-            target = _block(read, bid)
-            if target is not None and target.get("mdx") is None:
-                print(f"error: block {bid} is unreadable (mdx null): replacing it would "
-                      "discard content you have not seen. Use delete-block if you mean "
-                      "to remove it.", file=sys.stderr)
-                return 1
             return _run_edit(ws, pid, [{"replaceBlock": {"blockId": bid, "newMdx": mdx}}],
-                             read)
+                             page_blocks(ws, pid))
         elif cmd == "replace-text":
             ws, pid, bid, original, replacement = args[:5]
             return _run_edit(ws, pid, [{"replaceText": {
                 "blockId": bid, "original": original, "replacement": replacement}}],
-                _shorthand_read(ws, pid, [bid]))
+                page_blocks(ws, pid))
         elif cmd == "delete-block":
             ws, pid, bid = args[:3]
             return _run_edit(ws, pid, [{"deleteBlock": {"blockId": bid}}],
-                             _shorthand_read(ws, pid, [bid]))
+                             page_blocks(ws, pid))
         elif cmd == "move-block":
             ws, pid, bid, position, anchor = args[:5]
             return _run_edit(ws, pid, [{"moveBlock": {
                 "blockId": bid, "position": position, "anchorBlockId": anchor}}],
-                _shorthand_read(ws, pid, [bid, anchor]))
+                page_blocks(ws, pid))
         elif cmd == "insert-block":
             ws, pid, position = args[:3]
             if position in ("start", "end"):
@@ -1497,7 +1513,7 @@ def main(argv: list[str]) -> int:
             if anchor:
                 body["anchorBlockId"] = anchor
             return _run_edit(ws, pid, [{"insertContent": body}],
-                             _shorthand_read(ws, pid, [anchor] if anchor else []))
+                             page_blocks(ws, pid))
         elif cmd == "version":
             local, remote = local_version(), remote_version()
             print(f"local:  {local or 'unknown'}")

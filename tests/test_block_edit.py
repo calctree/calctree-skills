@@ -115,9 +115,39 @@ class SendsWhatWasRead(Base):
         read = read_of(blk("img", None, type_="img"))
         g = FakeGraph()
         with mock.patch.object(ct, "gql", g):
-            with self.assertRaises(ct.CalcTreeError):
+            with self.assertRaisesRegex(ValueError, "unreadable"):
                 ct.replace_block(WS, PAGE, "img", "New text", read)
+            # The generic path enforces it too, fingerprint given or not.
+            for body in ({"blockId": "img", "newMdx": "New"},
+                         {"blockId": "img", "newMdx": "New", "fingerprint": "fp-img"}):
+                with self.assertRaisesRegex(ValueError, "unreadable"):
+                    ct.edit_page_blocks(WS, PAGE, [{"replaceBlock": body}], read)
         self.assertEqual(g.edit_calls, [])
+
+    def test_an_op_with_no_fingerprint_is_never_sent(self):
+        g = FakeGraph()
+        cases = [
+            # target not among the top-level blocks read (inside columns, or gone)
+            ([{"replaceText": {"blockId": "nested", "original": "a", "replacement": "b"}}],
+             read_of(blk("a", "A"))),
+            # anchor not in the read
+            ([{"insertContent": {"position": "after", "anchorBlockId": "nested",
+                                 "content": "X"}}], read_of(blk("a", "A"))),
+            # an id twice in the read
+            ([{"deleteBlock": {"blockId": "a"}}], read_of(blk("a", "A"), blk("a", "A2"))),
+            # no read and no fingerprint
+            ([{"deleteBlock": {"blockId": "a"}}], None),
+        ]
+        with mock.patch.object(ct, "gql", g):
+            for ops, read in cases:
+                with self.assertRaisesRegex(ValueError, "fingerprint"):
+                    ct.edit_page_blocks(WS, PAGE, ops, read)
+        self.assertEqual(g.edit_calls, [])
+
+    def test_an_insert_at_start_or_end_needs_no_fingerprint(self):
+        g = FakeGraph(edits=[OK])
+        self.run_edit(g, [{"insertContent": {"position": "end", "content": "X"}}], None)
+        self.assertEqual(len(g.edit_calls), 1)
 
     def test_an_op_must_set_exactly_one_kind(self):
         with self.assertRaises(ValueError):
@@ -294,9 +324,37 @@ class UnknownOutcome(Base):
         self.assertEqual((e.code, e.outcome), ("WRITE_FAILED", "unknown"))
         self.assertEqual(e.block_ids, ["n1", "n2"])
         self.assertEqual(e.present_ids, ["n1"])
-        self.assertEqual(e.absent_ids, ["n2"])
-        self.assertEqual(e.unchecked_ids, [])
+        # The edit is all or nothing: n1 is there, so it applied, and n2 is nested.
+        self.assertEqual(e.absent_ids, [])
+        self.assertEqual(e.unchecked_ids, ["n2"])
         self.assertEqual(e.blocks, after)
+
+    def test_write_failed_with_no_minted_id_on_the_page_reports_absent(self):
+        read = read_of(blk("a", "A"))
+        g = FakeGraph(reads=[read], edits=[refusal("WRITE_FAILED", statementsCreated=0,
+                                                   blockIds=["n1", "n2"])])
+        e = self.edit_fails(g, self.OPS, read)
+        self.assertEqual((e.present_ids, e.absent_ids, e.unchecked_ids),
+                         ([], ["n1", "n2"], []))
+
+    def test_an_insert_beside_a_nested_anchor_never_reports_absent(self):
+        read = read_of(blk("a", "A"))
+        ops = [{"insertContent": {"position": "after", "anchorBlockId": "colchild",
+                                  "anchorFingerprint": "fp-colchild", "content": "X"}}]
+        g = FakeGraph(reads=[read], edits=[refusal("WRITE_FAILED", statementsCreated=0,
+                                                   blockIds=["n1"])])
+        e = self.edit_fails(g, ops, read)
+        self.assertEqual((e.present_ids, e.absent_ids, e.unchecked_ids), ([], [], ["n1"]))
+
+    def test_an_answer_with_no_result_is_an_unknown_outcome(self):
+        read = read_of(blk("a", "A"))
+        ops = [{"deleteBlock": {"blockId": "a"}}]
+        for answer in (None, ct.CalcTreeError("GraphQL response carried no data"),
+                       ct.CalcTreeError("HTTP 400 from the GraphQL endpoint: bad")):
+            g = FakeGraph(reads=[read], edits=[answer])
+            e = self.edit_fails(g, ops, read)
+            self.assertEqual((e.code, e.outcome), ("UNKNOWN", "unknown"))
+            self.assertEqual((len(g.edit_calls), g.read_calls), (1, 1))
 
     def test_a_timeout_rereads_once_and_does_not_write_again(self):
         read = read_of(blk("a", "A"))
@@ -349,7 +407,7 @@ class Refused(Base):
     def test_codes_refused_before_write_are_raised_without_a_reread(self):
         for code in ("NOT_FOUND", "BLOCK_NOT_FOUND", "BLOCK_AMBIGUOUS"):
             g = FakeGraph(edits=[refusal(code, statementsCreated=0)])
-            e = self.edit_fails(g, [{"deleteBlock": {"blockId": "a"}}], None)
+            e = self.edit_fails(g, [{"deleteBlock": {"blockId": "a"}}], read_of(blk("a", "A"), blk("b", "B")))
             self.assertEqual((e.code, e.outcome), (code, "refused"))
             self.assertEqual(g.read_calls, 0)
             self.assertEqual(len(g.edit_calls), 1)
@@ -358,13 +416,13 @@ class Refused(Base):
         g = FakeGraph(edits=[refusal("INVALID_OPERATION", operationIndex=1,
                                      statementsCreated=2)])
         e = self.edit_fails(g, [{"deleteBlock": {"blockId": "a"}},
-                                {"deleteBlock": {"blockId": "b"}}], None)
+                                {"deleteBlock": {"blockId": "b"}}], read_of(blk("a", "A"), blk("b", "B")))
         self.assertEqual((e.operation_index, e.statements_created), (1, 2))
 
     def test_a_schema_validation_error_is_refused_not_unknown(self):
         g = FakeGraph(edits=[ct._graphql_error([{
             "message": "Unknown argument", "extensions": {"code": "GRAPHQL_VALIDATION_FAILED"}}])])
-        e = self.edit_fails(g, [{"deleteBlock": {"blockId": "a"}}], None)
+        e = self.edit_fails(g, [{"deleteBlock": {"blockId": "a"}}], read_of(blk("a", "A"), blk("b", "B")))
         self.assertEqual(e.outcome, "refused")
         self.assertEqual(g.read_calls, 0)
 
@@ -414,6 +472,12 @@ class Transport(unittest.TestCase):
         with self.assertRaises(ct.TransportError):
             self.call(http_error(502, b"<html>Bad gateway</html>"))
 
+    def test_a_failure_reading_an_error_body_is_a_transport_failure(self):
+        err = http_error(502, b"")
+        err.read = mock.Mock(side_effect=socket.timeout("timed out"))
+        with self.assertRaises(ct.TransportError):
+            self.call(err)
+
     def test_a_4xx_without_graphql_errors_is_not_a_transport_failure(self):
         with self.assertRaises(ct.CalcTreeError) as cm:
             self.call(http_error(403, b"forbidden"))
@@ -441,7 +505,8 @@ class Transport(unittest.TestCase):
         answers = [socket.timeout("timed out"), FakeResponse(json.dumps({"data": after}).encode())]
         with mock.patch("urllib.request.urlopen", side_effect=answers) as urlopen:
             with self.assertRaises(ct.BlockEditError) as cm:
-                ct.edit_page_blocks(WS, PAGE, [{"deleteBlock": {"blockId": "a"}}])
+                ct.edit_page_blocks(WS, PAGE, [{"deleteBlock": {
+                    "blockId": "a", "fingerprint": "fp-a"}}])
         self.assertEqual(urlopen.call_count, 2)
         self.assertEqual(cm.exception.outcome, "unknown")
         self.assertEqual(cm.exception.blocks["blocks"][0]["id"], "a")
@@ -476,7 +541,13 @@ class Cli(unittest.TestCase):
     def test_replace_block_refuses_an_unreadable_block(self):
         g = FakeGraph(reads=[read_of(blk("img", None, type_="img"))])
         code, _, err = self.cli(g, "replace-block", WS, PAGE, "img", "-", stdin="New")
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 2)
+        self.assertIn("unreadable", err)
+        self.assertEqual(g.edit_calls, [])
+        g = FakeGraph(reads=[read_of(blk("img", None, type_="img"))])
+        code, _, err = self.cli(g, "edit", WS, PAGE, "-", stdin=json.dumps(
+            [{"replaceBlock": {"blockId": "img", "newMdx": "New"}}]))
+        self.assertEqual(code, 2)
         self.assertIn("unreadable", err)
         self.assertEqual(g.edit_calls, [])
 

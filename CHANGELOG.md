@@ -23,8 +23,9 @@ Edit a page by block id instead of rebuilding it. Needs the pages API's `pageBlo
   re-reads the page, and retries once only for `replaceText`, `moveBlock` and
   `insertContent` whose blocks are unchanged; `replaceBlock` and `deleteBlock` are never
   retried, because the change may be a new comment. `WRITE_FAILED` and timeouts are never
-  resent: the skill reads the page once and reports which new blocks are on it. SKILL.md
-  has a table of every code and what to do next.
+  resent: the skill reads the page once and reports which new blocks are on it. An op
+  with no fingerprint, and a replace of an unreadable block, are refused before anything
+  is sent. SKILL.md has a table of every code and what to do next.
 - **Other stacks.** `CALCTREE_APP_URL` sets the base of page links, next to
   `CALCTREE_GRAPH_URL`, and the CLI prints the GraphQL URL it uses.
 - GraphQL errors now keep their `extensions`, also when they arrive with an HTTP error

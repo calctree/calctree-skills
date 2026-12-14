@@ -1006,8 +1006,9 @@ not visible to this workspace, one with no source page, one never published, or 
 that does not exist. Then read the page with the `calculation` query. The reference's
 statement has engine `calcSource`. Check that the `codeTitle.*` values downstream are not
 null. Never edit a `calcSource` statement's JSON formula with `createOrUpdateCalculation`.
-To change a reference's inputs, rebuild the page (§ 14). A second tag added alongside the
-first leaves both live.
+To change a reference's inputs, replace the reference block by id (§ 16): read the page
+with `blocks`, then `replace-block` that block with the new `PageReference` MDX. Do not
+add a second tag alongside the first: that leaves both live.
 
 ### Structuring a library of calculations
 
@@ -1106,8 +1107,9 @@ Rules:
 
 The full sequence for programmatically creating a set of interconnected calculation pages:
 
-1. **Delete** any existing pages (tolerates already-deleted pages).
-2. **Create** each page with `create_page_in_tree`. Optionally set units with `updatePage`.
+1. **Find** the pages an earlier run made (the manifest). A page that exists is changed by
+   editing its blocks by id (§ 16), never deleted and re-created.
+2. **Create** each page that does not exist yet with `create_page_in_tree`. Optionally set units with `updatePage`.
 3. **Upload CSV datasets** to each page that needs them.
 4. **Wait 60 seconds** for dataset processing.
 5. **Insert MDX** with `insertMDXContent`. Titles are set automatically from the MDX
@@ -1341,6 +1343,11 @@ A shorthand's fingerprint guards only the moment between its own read and its wr
 wrote the new MDX from an earlier read, pass that read's fingerprint: use `edit` with
 `"fingerprint"` set, or `edit_page_blocks(..., read)` with that earlier read.
 
+Every target and anchor must have a fingerprint, from the read or set by you. **The skill
+refuses to send an op that has none** (`ValueError`, exit 2, nothing written): with no
+fingerprint nothing stops the edit from overwriting a change or a comment it has not
+seen. It also refuses a `replaceBlock` whose target read as unreadable, on every path.
+
 ### When an edit fails
 
 A refusal carries `extensions.code`. The helper raises `BlockEditError` with `code`,
@@ -1355,12 +1362,12 @@ the page read again (`blocks`) where it made one, and the minted ids it found
 | `BLOCK_AMBIGUOUS` | Two blocks share that id. | Nothing written. Raises, no retry. | Do not edit that block by id. Tell the user; the read's `warnings` name the duplicate. |
 | `CONFLICT` | A fingerprint no longer matches (someone edited or commented on the block), or the page changed during the edit. | Always reads the page again. Retries **once** with the fresh fingerprints, and only when every op is `replaceText`, `moveBlock` or `insertContent`, the refusal's `statementsCreated` is 0, and every target's and anchor's MDX is non-null and unchanged. `replaceBlock` and `deleteBlock` are **never** retried: the change may be a new comment, which a replace or delete would remove. Never a second retry. | Compare the fresh blocks on the error with what you meant to change. MDX unchanged but fingerprint changed means a comment or a property changed: ask the user before replacing or deleting that block. MDX changed: rebuild your edit from the fresh MDX. |
 | `INVALID_OPERATION` | Operation `operationIndex` cannot be done as asked (bad position, `original` not found exactly once, `original` touching an equation or mention, an op with no or several kinds). | Nothing written. Raises with `operation_index`, no retry. | Fix that operation. For `replaceText`, quote a longer `original` that occurs once, or use `replaceBlock`. |
-| `WRITE_FAILED` | The edit was sent but not confirmed: it may or may not have applied. | **Never retried.** Reads the page once and reports which minted `blockIds` are on it (`present_ids`, `absent_ids`). If that read fails, the outcome is unknown and the ids are "not checked". | Look at the fresh blocks before doing anything. Minted ids present: the edit applied. Absent, and the targets unchanged: it did not, and you may send it again yourself. Not checked: read the page yourself first. |
+| `WRITE_FAILED` | The edit was sent but not confirmed: it may or may not have applied. | **Never retried.** Reads the page once and reports which minted `blockIds` are on it (`present_ids`, `absent_ids`, `unchecked_ids`). The edit is all or nothing, so one id present means it applied, and the ids not listed sit inside a container (not checked). Ids are reported absent only when none is on the page and every op puts its first new block at the top level. If the read fails, the outcome is unknown and every id is "not checked". | Look at the fresh blocks before doing anything. Minted ids present: the edit applied. Absent, and the targets unchanged: it did not, and you may send it again yourself. Not checked: read the page yourself first. |
 | Transport failure (timeout, dropped connection, HTTP 5xx, a body that is not JSON) | No answer came back, so whether the edit applied is unknown. `code` is `TRANSPORT`. | Same as `WRITE_FAILED`: one re-read, no second write. No minted ids are known. | Check the targets in the fresh blocks (does the text already read the new way, is the inserted block there?) before you send anything again. |
 
 Any other error from `editPageBlocks` (for example a bare `"Unexpected error."`, which is
-also what a bad key looks like) is treated as an unknown outcome too: one re-read, no
-second write. A schema validation error (`GRAPHQL_VALIDATION_FAILED`) is refused before it
+also what a bad key looks like, or an answer with neither data nor errors) is treated as
+an unknown outcome too: one re-read, no second write. A schema validation error (`GRAPHQL_VALIDATION_FAILED`) is refused before it
 runs, so nothing was written.
 
 ### Known limits
@@ -1374,6 +1381,7 @@ runs, so nothing was written.
   kept, and an empty root paragraph appears after the toggle. To change a toggle's title,
   use `replaceText` on the toggle block.
 - **`pageBlocks` lists top-level blocks only**: blocks inside columns are not listed, so they
-  have no fingerprint here, and the shorthands send them without one (they say so).
+  have no fingerprint, and the skill will not edit them by id (it refuses an op with no
+  fingerprint). Move or replace the column block as a whole, or ask the user.
 - **Several clients at once**: a fingerprint protects up to the moment the edit reads the
   page. An edit another client makes after that is merged, not refused.
