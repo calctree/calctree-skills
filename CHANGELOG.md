@@ -7,6 +7,29 @@ Get the latest zip from
 [releases/latest/download/calctree.zip](https://github.com/calctree/calctree-skills/releases/latest/download/calctree.zip).
 In Claude Code, run `/plugin marketplace update calctree`.
 
+## 1.3.0
+
+Edit a page by block id instead of rebuilding it. Needs the pages API's `pageBlocks` and
+`editPageBlocks` on the endpoint you use.
+
+- **Read a page as blocks.** `blocks <ws> <page>` lists every top-level block with its id,
+  type, fingerprint and MDX, plus the read's warnings. A block whose MDX the server cannot
+  write is marked unreadable, and the skill never writes it back.
+- **Edit one block by id.** `replace-text`, `replace-block`, `delete-block`, `move-block`
+  and `insert-block` each read the page and send back the fingerprint they read; `edit`
+  takes several operations as JSON. From Python: `page_blocks()` and `edit_page_blocks()`.
+  The docs no longer tell you to delete and re-create a page to change it.
+- **Safe failures.** A refusal raises `BlockEditError` with its code. A CONFLICT always
+  re-reads the page, and retries once only for `replaceText`, `moveBlock` and
+  `insertContent` whose blocks are unchanged; `replaceBlock` and `deleteBlock` are never
+  retried, because the change may be a new comment. `WRITE_FAILED` and timeouts are never
+  resent: the skill reads the page once and reports which new blocks are on it. SKILL.md
+  has a table of every code and what to do next.
+- **Other stacks.** `CALCTREE_APP_URL` sets the base of page links, next to
+  `CALCTREE_GRAPH_URL`, and the CLI prints the GraphQL URL it uses.
+- GraphQL errors now keep their `extensions`, also when they arrive with an HTTP error
+  status.
+
 ## 1.2.0
 
 Three additions to the authoring guidance, each from a mistake made in a live session.

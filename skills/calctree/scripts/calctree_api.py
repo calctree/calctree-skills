@@ -14,14 +14,17 @@ Usable two ways:
 Env:
   CALCTREE_API_KEY   required
   CALCTREE_GRAPH_URL optional, defaults to production
+  CALCTREE_APP_URL   optional, defaults to production; the base of printed page links
 
 Run `python3 calctree_api.py --help` for the command list.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import socket
 import sys
 import time
 import urllib.error
@@ -38,11 +41,44 @@ GRAPH_URL = os.environ.get("CALCTREE_GRAPH_URL") or "https://graph.calctree.com/
 # silently stops matching. Do not go back to a hex value.
 LATEST_REVISION_ID = "~"
 
-APP_URL = "https://app.calctree.com"
+APP_URL = (os.environ.get("CALCTREE_APP_URL") or "https://app.calctree.com").rstrip("/")
 
 
 class CalcTreeError(RuntimeError):
     pass
+
+
+class GraphQLError(CalcTreeError):
+    """The endpoint answered with GraphQL errors. `errors` keeps each error whole,
+    `extensions` included, so a caller can branch on `extensions.code`."""
+
+    def __init__(self, message: str, errors: list[dict], http_status: int | None = None):
+        super().__init__(message)
+        self.errors = errors
+        self.http_status = http_status
+
+    @property
+    def extensions(self) -> dict:
+        """The first error's extensions: the one a refusal carries its code in."""
+        for e in self.errors:
+            ext = e.get("extensions")
+            if isinstance(ext, dict):
+                return ext
+        return {}
+
+    @property
+    def code(self) -> str | None:
+        return self.extensions.get("code")
+
+
+class TransportError(CalcTreeError):
+    """No usable answer came back: a timeout, a dropped connection, an HTTP 5xx with
+    no GraphQL errors in it, or a body that is not JSON. For a write, whether it
+    applied is unknown."""
+
+    def __init__(self, message: str, http_status: int | None = None):
+        super().__init__(message)
+        self.http_status = http_status
 
 
 def _auth_headers() -> dict[str, str]:
@@ -58,6 +94,21 @@ def _auth_headers() -> dict[str, str]:
 GQL_TIMEOUT_S = 90
 
 
+def _graphql_error(errors: list, http_status: int | None = None) -> GraphQLError:
+    errors = [e if isinstance(e, dict) else {"message": str(e)} for e in errors]
+    msg = "; ".join(e.get("message", "?") for e in errors)
+    prefix = f"HTTP {http_status}, GraphQL" if http_status else "GraphQL"
+    # An invalid or empty API key surfaces as a bare "Unexpected error." with no
+    # 401 and no mention of auth, so name the likely cause instead of passing it on.
+    if re.search(r"unexpected error", msg, re.I):
+        return GraphQLError(
+            f"{prefix}: {msg} — this is what an invalid or empty CALCTREE_API_KEY "
+            "looks like; check the key before debugging anything else.",
+            errors, http_status,
+        )
+    return GraphQLError(f"{prefix}: {msg}", errors, http_status)
+
+
 def gql(query: str, variables: dict, timeout: int = GQL_TIMEOUT_S) -> dict:
     body = json.dumps({"query": query, "variables": variables}).encode()
     req = urllib.request.Request(
@@ -66,21 +117,33 @@ def gql(query: str, variables: dict, timeout: int = GQL_TIMEOUT_S) -> dict:
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as res:
-            payload = json.loads(res.read())
+            raw = res.read()
     except urllib.error.HTTPError as e:
-        detail = e.read()[:400].decode(errors="replace")
-        raise CalcTreeError(f"HTTP {e.code} from the GraphQL endpoint: {detail}") from None
+        # A refusal can arrive with a 4xx or 5xx status and still carry GraphQL
+        # errors with their extensions; keep them rather than flattening to text.
+        raw_err = e.read()
+        try:
+            payload = json.loads(raw_err)
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("errors"):
+            raise _graphql_error(payload["errors"], e.code) from None
+        detail = raw_err[:400].decode(errors="replace")
+        msg = f"HTTP {e.code} from the GraphQL endpoint: {detail}"
+        if e.code >= 500:
+            raise TransportError(msg, e.code) from None
+        raise CalcTreeError(msg) from None
+    except (urllib.error.URLError, socket.timeout, TimeoutError,
+            http.client.HTTPException, ConnectionError) as e:
+        raise TransportError(f"no answer from {GRAPH_URL}: {e}") from None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, TypeError):
+        raise TransportError(
+            f"the answer from {GRAPH_URL} is not JSON: {raw[:200]!r}") from None
     errors = payload.get("errors")
     if errors:
-        msg = "; ".join(e.get("message", "?") for e in errors)
-        # An invalid or empty API key surfaces as a bare "Unexpected error." with no
-        # 401 and no mention of auth, so name the likely cause instead of passing it on.
-        if re.search(r"unexpected error", msg, re.I):
-            raise CalcTreeError(
-                f"GraphQL: {msg} — this is what an invalid or empty CALCTREE_API_KEY "
-                "looks like; check the key before debugging anything else."
-            )
-        raise CalcTreeError(f"GraphQL: {msg}")
+        raise _graphql_error(errors)
     if "data" not in payload:
         raise CalcTreeError("GraphQL response carried no data")
     return payload["data"]
@@ -291,6 +354,380 @@ def insert_mdx_content(workspace_id: str, page_id: str, mdx: str,
          "position": position or {"path": [0]}},
     )
     return d["insertMDXContent"]
+
+
+# ---- BLOCKS: read a page as blocks, edit one block by id ----
+
+PAGE_BLOCKS_QUERY = """query($workspaceId: ID!, $pageId: ID!){
+  pageBlocks(workspaceId: $workspaceId, pageId: $pageId){
+    blocks { id type mdx fingerprint }
+    warnings
+  }
+}"""
+
+EDIT_PAGE_BLOCKS_MUTATION = """mutation($workspaceId: ID!, $pageId: ID!, $operations: [BlockEditOperationInput!]!){
+  editPageBlocks(workspaceId: $workspaceId, pageId: $pageId, operations: $operations){
+    blockIds statementsCreated statementsDeleted warnings
+  }
+}"""
+
+EDIT_OPS = ("insertContent", "replaceBlock", "deleteBlock", "moveBlock", "replaceText")
+# Only these may be retried once after a CONFLICT. replaceBlock and deleteBlock never
+# are: the fingerprint covers comment marks, so a CONFLICT may mean someone just
+# commented on the block, and replacing or deleting it again would drop the comment.
+RETRYABLE_OPS = ("replaceText", "moveBlock", "insertContent")
+# Refusals the server makes before anything is written (C-edit-api). Every other
+# failure of the mutation leaves the outcome unknown.
+REFUSED_BEFORE_WRITE = ("NOT_FOUND", "BLOCK_NOT_FOUND", "BLOCK_AMBIGUOUS", "CONFLICT",
+                        "INVALID_OPERATION")
+# Errors raised before the resolver runs at all: the request never executed.
+NOT_EXECUTED = ("GRAPHQL_PARSE_FAILED", "GRAPHQL_VALIDATION_FAILED", "BAD_USER_INPUT")
+TRANSPORT = "TRANSPORT"  # BlockEditError.code when no GraphQL answer came back
+
+
+class BlockEditError(CalcTreeError):
+    """editPageBlocks did not succeed.
+
+    code              the refusal's extensions.code, or TRANSPORT
+    outcome           "refused": nothing was written (statements may still have been
+                      created; see statements_created). "unknown": the edit may or may
+                      not have applied (WRITE_FAILED, a transport failure, or an error
+                      with no C-edit-api code) and must not be replayed blindly.
+    operation_index   which operation INVALID_OPERATION names, else None
+    statements_created  extensions.statementsCreated, None if the refusal had none
+    block_ids         the ids the edit minted (WRITE_FAILED only)
+    blocks            the page read again after the failure ({"blocks", "warnings"}),
+                      or None when no re-read was made or it failed
+    reread_error      why that re-read failed, if it did
+    present_ids, absent_ids, unchecked_ids
+                      for an unknown outcome: the minted ids found among the page's
+                      top-level blocks, not found there, and not checked (the re-read
+                      failed, or the id may sit inside a container the read does not
+                      list)
+    retried           True when this failure came from the single automatic retry
+    """
+
+    def __init__(self, message: str, *, code: str | None, outcome: str,
+                 operation_index: int | None = None,
+                 statements_created: int | None = None,
+                 block_ids: list[str] | None = None,
+                 blocks: dict | None = None, reread_error: str | None = None,
+                 present_ids: list[str] | None = None,
+                 absent_ids: list[str] | None = None,
+                 unchecked_ids: list[str] | None = None,
+                 retried: bool = False, errors: list[dict] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.outcome = outcome
+        self.operation_index = operation_index
+        self.statements_created = statements_created
+        self.block_ids = block_ids or []
+        self.blocks = blocks
+        self.reread_error = reread_error
+        self.present_ids = present_ids or []
+        self.absent_ids = absent_ids or []
+        self.unchecked_ids = unchecked_ids or []
+        self.retried = retried
+        self.errors = errors or []
+
+    def as_dict(self) -> dict:
+        return {
+            "code": self.code, "outcome": self.outcome, "message": str(self),
+            "operationIndex": self.operation_index,
+            "statementsCreated": self.statements_created,
+            "blockIds": self.block_ids, "retried": self.retried,
+            "presentIds": self.present_ids, "absentIds": self.absent_ids,
+            "uncheckedIds": self.unchecked_ids,
+            "rereadError": self.reread_error, "blocks": self.blocks,
+        }
+
+
+def page_blocks(workspace_id: str, page_id: str) -> dict:
+    """The page as its top-level blocks, in order: {"blocks": [{id, type, mdx,
+    fingerprint}], "warnings": [...]}. What you read before editing by id.
+
+    `mdx` is None when the server cannot write the block whole (an image, a type
+    with no MDX form, a statement it cannot find, ...); a warning names it. Such a
+    block is UNREADABLE: never write its MDX back, and never replace it with MDX you
+    composed without seeing it. Move or delete it by id instead. `id` is None for a
+    block that has none; it cannot be edited by id.
+
+    Held toggle children and nested list items are listed as blocks of their own,
+    with no marker of what holds them: their indent is not in the MDX.
+    """
+    d = gql(PAGE_BLOCKS_QUERY, {"workspaceId": workspace_id, "pageId": page_id})
+    pb = d.get("pageBlocks")
+    if pb is None:
+        raise CalcTreeError(f"page {page_id} is not in workspace {workspace_id}")
+    return {"blocks": pb.get("blocks") or [], "warnings": pb.get("warnings") or []}
+
+
+def _op_kind(op: dict) -> str:
+    keys = [k for k in op if op.get(k) is not None]
+    if len(keys) != 1 or keys[0] not in EDIT_OPS:
+        raise ValueError(f"an operation sets exactly one of {', '.join(EDIT_OPS)}: {op!r}")
+    return keys[0]
+
+
+def _validate_ops(operations: list[dict]) -> None:
+    if not operations:
+        raise ValueError("no operations")
+    for i, op in enumerate(operations):
+        kind = _op_kind(op)
+        body = op[kind]
+        # Never write back an unreadable block: its mdx is None, and so is anything
+        # built from it.
+        for field in ("content", "newMdx"):
+            if field in body and not isinstance(body[field], str):
+                raise ValueError(
+                    f"operation {i} ({kind}): {field} must be MDX text, got "
+                    f"{body[field]!r}. A block whose mdx read null is unreadable and "
+                    "must never be written back; move or delete it by id instead.")
+            if field in body and not body[field].strip():
+                raise ValueError(f"operation {i} ({kind}): {field} is empty")
+
+
+def _op_refs(op: dict) -> list[tuple[str, str]]:
+    """(block id, fingerprint field) for the target and the anchor of one op."""
+    kind = _op_kind(op)
+    body = op[kind]
+    refs = []
+    if body.get("blockId"):
+        refs.append((body["blockId"], "fingerprint"))
+    if body.get("anchorBlockId"):
+        refs.append((body["anchorBlockId"], "anchorFingerprint"))
+    return refs
+
+
+def _by_id(read: dict) -> dict[str, list[dict]]:
+    out: dict[str, list[dict]] = {}
+    for b in read.get("blocks") or []:
+        if b.get("id"):
+            out.setdefault(b["id"], []).append(b)
+    return out
+
+
+def _with_fingerprints(operations: list[dict], read: dict) -> list[dict]:
+    """Copy of the ops with every missing fingerprint filled from `read`. A
+    fingerprint the caller gave is kept: it is the one their edit was based on."""
+    index = _by_id(read)
+    out = []
+    for op in operations:
+        kind = _op_kind(op)
+        body = dict(op[kind])
+        for block_id, field in _op_refs(op):
+            found = index.get(block_id) or []
+            if not body.get(field) and len(found) == 1:
+                body[field] = found[0]["fingerprint"]
+        out.append({kind: body})
+    return out
+
+
+def _retry_ops(operations: list[dict], read: dict | None, fresh: dict,
+               statements_created) -> tuple[list[dict] | None, str]:
+    """The ops to retry once after a CONFLICT, with fresh fingerprints, or None and
+    the reason there is no retry."""
+    if read is None:
+        return None, "no earlier read to compare with, so no automatic retry"
+    kinds = [_op_kind(op) for op in operations]
+    if any(k not in RETRYABLE_OPS for k in kinds):
+        bad = sorted({k for k in kinds if k not in RETRYABLE_OPS})
+        return None, (f"{', '.join(bad)} is never retried automatically: the fingerprint "
+                      "covers comments, and a new comment would be lost")
+    if statements_created != 0:
+        return None, (f"the refusal reports statementsCreated={statements_created!r}; "
+                      "a retry could create them twice")
+    before, after = _by_id(read), _by_id(fresh)
+    retry = []
+    for op in operations:
+        kind = _op_kind(op)
+        body = dict(op[kind])
+        for block_id, field in _op_refs(op):
+            old, new = before.get(block_id) or [], after.get(block_id) or []
+            if len(old) != 1 or len(new) != 1:
+                return None, f"block {block_id} is not exactly once in both reads"
+            old, new = old[0], new[0]
+            if body.get(field) and body[field] != old["fingerprint"]:
+                return None, (f"the {field} sent for {block_id} is not from the read "
+                              "passed in, so its MDX cannot be compared")
+            if old.get("mdx") is None or new.get("mdx") is None:
+                return None, f"block {block_id} is unreadable (mdx null)"
+            if old["mdx"] != new["mdx"]:
+                return None, f"block {block_id} changed since it was read"
+            if body.get(field):
+                body[field] = new["fingerprint"]
+        retry.append({kind: body})
+    return retry, ""
+
+
+def _unknown_outcome(workspace_id: str, page_id: str, operations: list[dict],
+                     read: dict | None, message: str, code: str, block_ids: list[str],
+                     statements_created, retried: bool,
+                     errors: list[dict] | None = None) -> BlockEditError:
+    """Read the page once and say which minted ids are on it. Never writes."""
+    try:
+        fresh = page_blocks(workspace_id, page_id)
+    except CalcTreeError as e:
+        return BlockEditError(
+            f"{message}. Outcome unknown: the page could not be read again ({e}), so "
+            "the minted ids are not checked. Read the page before doing anything else.",
+            code=code, outcome="unknown", statements_created=statements_created,
+            block_ids=block_ids, blocks=None, reread_error=str(e),
+            unchecked_ids=list(block_ids), retried=retried, errors=errors)
+    top = {b["id"] for b in fresh["blocks"] if b.get("id")}
+    known_top = top | set(_by_id(read or {"blocks": []}))
+    # A block inserted inside a container (a column) or replacing a nested block is
+    # not a top-level block, so not finding it proves nothing.
+    nested = any(
+        (_op_kind(op) == "insertContent"
+         and str(op["insertContent"].get("position", "")).startswith("inside"))
+        or (_op_kind(op) == "replaceBlock" and op["replaceBlock"]["blockId"] not in known_top)
+        for op in operations)
+    present = [i for i in block_ids if i in top]
+    missing = [i for i in block_ids if i not in top]
+    absent, unchecked = ([], missing) if nested else (missing, [])
+    return BlockEditError(
+        f"{message}. Outcome unknown; the page was read again: minted ids present "
+        f"{present}, absent {absent}, not checked {unchecked}. Nothing was resent.",
+        code=code, outcome="unknown", statements_created=statements_created,
+        block_ids=block_ids, blocks=fresh, present_ids=present, absent_ids=absent,
+        unchecked_ids=unchecked, retried=retried, errors=errors)
+
+
+def _send_edit(workspace_id: str, page_id: str, operations: list[dict]) -> dict:
+    d = gql(EDIT_PAGE_BLOCKS_MUTATION,
+            {"workspaceId": workspace_id, "pageId": page_id, "operations": operations})
+    return d["editPageBlocks"]
+
+
+def edit_page_blocks(workspace_id: str, page_id: str, operations: list[dict],
+                     read: dict | None = None) -> dict:
+    """Edit a page's blocks by id with editPageBlocks, all or nothing.
+
+    `operations` is a list of one-key dicts in the mutation's own shape, e.g.
+      {"replaceText": {"blockId": b, "original": "8 m", "replacement": "9 m"}}
+    `read` is the page_blocks() result your edit is based on. Pass it: missing
+    fingerprints are filled from it (the skill never computes one), and only with it
+    can a CONFLICT be retried. A fingerprint you set yourself is sent unchanged.
+
+    Returns {blockIds, statementsCreated, statementsDeleted, warnings, retried}.
+    Raises BlockEditError. What it does per failure:
+      CONFLICT: always reads the page again. Retries once, with the fresh
+        fingerprints, only when every op is replaceText, moveBlock or insertContent,
+        the refusal's statementsCreated is 0, and every target's and anchor's mdx is
+        non-null and the same in both reads. Never a second retry. Otherwise the
+        fresh read is on the error.
+      WRITE_FAILED, a transport failure (timeout, dropped connection, HTTP 5xx), or
+        an error with no C-edit-api code: the outcome is unknown. Reads the page once,
+        reports which minted ids are on it, and never writes again.
+      NOT_FOUND, BLOCK_NOT_FOUND, BLOCK_AMBIGUOUS, INVALID_OPERATION: nothing was
+        written; raised as is.
+    """
+    _validate_ops(operations)
+    ops = _with_fingerprints(operations, read) if read else [dict(o) for o in operations]
+    retried = False
+    while True:
+        try:
+            result = _send_edit(workspace_id, page_id, ops)
+            return {**result, "retried": retried}
+        except TransportError as e:
+            raise _unknown_outcome(workspace_id, page_id, ops, read, str(e), TRANSPORT,
+                                   [], None, retried) from None
+        except GraphQLError as e:
+            ext = e.extensions
+            code = ext.get("code")
+            created = ext.get("statementsCreated")
+            block_ids = list(ext.get("blockIds") or [])
+            if code in NOT_EXECUTED and not (e.http_status or 0) >= 500:
+                raise BlockEditError(str(e), code=code, outcome="refused",
+                                     retried=retried, errors=e.errors) from None
+            if code not in REFUSED_BEFORE_WRITE:
+                raise _unknown_outcome(workspace_id, page_id, ops, read, str(e),
+                                       code or "UNKNOWN", block_ids, created, retried,
+                                       e.errors) from None
+            if code != "CONFLICT":
+                raise BlockEditError(str(e), code=code, outcome="refused",
+                                     operation_index=ext.get("operationIndex"),
+                                     statements_created=created, retried=retried,
+                                     errors=e.errors) from None
+            # CONFLICT: always read again.
+            try:
+                fresh = page_blocks(workspace_id, page_id)
+            except CalcTreeError as re_err:
+                raise BlockEditError(
+                    f"{e}. The page could not be read again ({re_err}); read it before "
+                    "editing.", code=code, outcome="refused", statements_created=created,
+                    reread_error=str(re_err), retried=retried, errors=e.errors) from None
+            if retried:
+                raise BlockEditError(
+                    f"{e}. Second CONFLICT after the one automatic retry; the fresh "
+                    "blocks are on this error.", code=code, outcome="refused",
+                    statements_created=created, blocks=fresh, retried=True,
+                    errors=e.errors) from None
+            retry, why = _retry_ops(ops, read, fresh, created)
+            if retry is None:
+                raise BlockEditError(
+                    f"{e}. Not retried: {why}. The fresh blocks are on this error.",
+                    code=code, outcome="refused", statements_created=created,
+                    blocks=fresh, errors=e.errors) from None
+            ops, read, retried = retry, fresh, True
+
+
+def _block(read: dict, block_id: str) -> dict | None:
+    found = _by_id(read).get(block_id) or []
+    return found[0] if len(found) == 1 else None
+
+
+def replace_block(workspace_id: str, page_id: str, block_id: str, new_mdx: str,
+                  read: dict | None = None) -> dict:
+    """Replace one block with the blocks `new_mdx` describes (new ids). Reads the page
+    first unless `read` is given. Refuses an unreadable (mdx null) target: you cannot
+    know what replacing it would discard. Never retried after a CONFLICT."""
+    read = read or page_blocks(workspace_id, page_id)
+    target = _block(read, block_id)
+    if target is not None and target.get("mdx") is None:
+        raise CalcTreeError(
+            f"block {block_id} is unreadable (mdx null): replacing it would discard "
+            "content you have not seen. Delete it by id if you mean to remove it.")
+    return edit_page_blocks(workspace_id, page_id,
+                            [{"replaceBlock": {"blockId": block_id, "newMdx": new_mdx}}],
+                            read)
+
+
+def replace_text(workspace_id: str, page_id: str, block_id: str, original: str,
+                 replacement: str, read: dict | None = None) -> dict:
+    """Replace `original` (exactly once in the block's text) with `replacement`. The
+    block keeps its id, its other text and its comments."""
+    read = read or page_blocks(workspace_id, page_id)
+    return edit_page_blocks(workspace_id, page_id, [{"replaceText": {
+        "blockId": block_id, "original": original, "replacement": replacement}}], read)
+
+
+def delete_block(workspace_id: str, page_id: str, block_id: str,
+                 read: dict | None = None) -> dict:
+    read = read or page_blocks(workspace_id, page_id)
+    return edit_page_blocks(workspace_id, page_id,
+                            [{"deleteBlock": {"blockId": block_id}}], read)
+
+
+def move_block(workspace_id: str, page_id: str, block_id: str, position: str,
+               anchor_block_id: str, read: dict | None = None) -> dict:
+    """position: before, after, inside-start, inside-end (relative to the anchor)."""
+    read = read or page_blocks(workspace_id, page_id)
+    return edit_page_blocks(workspace_id, page_id, [{"moveBlock": {
+        "blockId": block_id, "position": position, "anchorBlockId": anchor_block_id}}],
+        read)
+
+
+def insert_block(workspace_id: str, page_id: str, mdx: str, position: str,
+                 anchor_block_id: str | None = None, read: dict | None = None) -> dict:
+    """position: start or end (no anchor), or before, after, inside-start, inside-end
+    (with an anchor). Returns the new blocks' ids in blockIds."""
+    read = read or page_blocks(workspace_id, page_id)
+    body = {"position": position, "content": mdx}
+    if anchor_block_id:
+        body["anchorBlockId"] = anchor_block_id
+    return edit_page_blocks(workspace_id, page_id, [{"insertContent": body}], read)
 
 
 # ---- TEMPLATES ----
@@ -814,7 +1251,97 @@ USAGE = """usage: python3 calctree_api.py <command> [args]
   delete      <workspaceId> <pageId>                 soft delete
   version                                            local and latest skill version
 
-'-' reads the MDX from stdin. Requires CALCTREE_API_KEY (except version)."""
+Block edits (read the page as blocks, then edit one block by id):
+  blocks        <workspaceId> <pageId> [--json]      id, type, fingerprint, MDX per block
+  edit          <workspaceId> <pageId> <ops.json|->  editPageBlocks with a JSON list of ops
+  replace-block <workspaceId> <pageId> <blockId> <file.mdx|->
+  replace-text  <workspaceId> <pageId> <blockId> <original> <replacement>
+  delete-block  <workspaceId> <pageId> <blockId>
+  move-block    <workspaceId> <pageId> <blockId> <before|after|inside-start|inside-end> <anchorBlockId>
+  insert-block  <workspaceId> <pageId> <start|end> <file.mdx|->
+  insert-block  <workspaceId> <pageId> <before|after|inside-start|inside-end> <anchorBlockId> <file.mdx|->
+
+Each block edit reads the page first and sends the fingerprints it read.
+
+'-' reads the MDX (or ops JSON) from stdin. Requires CALCTREE_API_KEY (except version).
+CALCTREE_GRAPH_URL and CALCTREE_APP_URL point it at another stack; the GraphQL URL
+in use is printed to stderr."""
+
+
+def _print_blocks(read: dict, mark: dict[str, str] | None = None) -> None:
+    for i, b in enumerate(read["blocks"]):
+        tag = (mark or {}).get(b.get("id") or "", "")
+        print(f"[{i}] {b.get('id') or '(no id: cannot be edited by id)'}  {b['type']}  "
+              f"fp={b['fingerprint']}{('  ' + tag) if tag else ''}")
+        if b.get("mdx") is None:
+            print("    UNREADABLE (mdx null): never write it back; move or delete it by id")
+        else:
+            for line in b["mdx"].splitlines() or [""]:
+                print(f"    | {line}")
+    print(f"{len(read['blocks'])} block(s)")
+    for w in read["warnings"]:
+        print(f"WARNING: {w}")
+
+
+def _expected_statements(operations: list[dict]) -> int:
+    n = 0
+    for op in operations:
+        body = next(iter(op.values()))
+        n += len(parse_mdx_blocks(body.get("content") or body.get("newMdx") or ""))
+    return n
+
+
+def _run_edit(workspace_id: str, page_id: str, operations: list[dict],
+              read: dict) -> int:
+    try:
+        r = edit_page_blocks(workspace_id, page_id, operations, read)
+    except BlockEditError as e:
+        print(f"error: {e}", file=sys.stderr)
+        print(f"code={e.code} outcome={e.outcome} retried={e.retried} "
+              f"operationIndex={e.operation_index} statementsCreated={e.statements_created}",
+              file=sys.stderr)
+        if e.block_ids:
+            print(f"minted ids: present={e.present_ids} absent={e.absent_ids} "
+                  f"not checked={e.unchecked_ids}", file=sys.stderr)
+        if e.blocks is not None:
+            print("page as read after the failure:", file=sys.stderr)
+            before = _by_id(read)
+            mark = {}
+            for b in e.blocks["blocks"]:
+                old = (before.get(b.get("id") or "") or [None])[0]
+                if b.get("id") and old is None:
+                    mark[b["id"]] = "(new)"
+                elif old is not None and old["fingerprint"] != b["fingerprint"]:
+                    mark[b["id"]] = ("(changed: mdx same, so a comment or a prop)"
+                                     if old.get("mdx") == b.get("mdx") else "(changed)")
+            stdout, sys.stdout = sys.stdout, sys.stderr
+            try:
+                _print_blocks(e.blocks, mark)
+            finally:
+                sys.stdout = stdout
+        return 1
+    print(f"blockIds={r['blockIds']} statementsCreated={r['statementsCreated']} "
+          f"statementsDeleted={r['statementsDeleted']} retried={r['retried']}")
+    for w in r.get("warnings") or []:
+        print(f"WARNING: {w}", file=sys.stderr)
+    expected = _expected_statements(operations)
+    if expected and r["statementsCreated"] == 0:
+        print(f"WARNING: the MDX holds {expected} named calculation block(s) but no "
+              "statement was created: the page will not compute", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _shorthand_read(workspace_id: str, page_id: str, ids: list[str]) -> dict:
+    read = page_blocks(workspace_id, page_id)
+    index = _by_id(read)
+    for block_id in ids:
+        n = len(index.get(block_id) or [])
+        if n != 1:
+            print(f"note: block {block_id} is {'not' if n == 0 else 'more than once'} "
+                  "among the top-level blocks read, so it is sent with no fingerprint "
+                  "(no conflict guard)", file=sys.stderr)
+    return read
 
 
 def _read_mdx(path: str) -> str:
@@ -826,6 +1353,8 @@ def main(argv: list[str]) -> int:
         print(USAGE)
         return 0
     cmd, args = argv[1], argv[2:]
+    if cmd != "version":
+        print(f"graph: {GRAPH_URL}", file=sys.stderr)
     try:
         if cmd == "pages":
             for p in list_workspace_pages(args[0]):
@@ -915,6 +1444,60 @@ def main(argv: list[str]) -> int:
         elif cmd == "delete":
             delete_page(args[0], args[1])
             print("deleted (soft)")
+        elif cmd == "blocks":
+            read = page_blocks(args[0], args[1])
+            if "--json" in args[2:]:
+                print(json.dumps(read, indent=2))
+            else:
+                print(f"page {args[1]}  {page_url(args[0], args[1])}")
+                _print_blocks(read)
+        elif cmd == "edit":
+            src = sys.stdin.read() if args[2] == "-" else open(args[2], encoding="utf-8").read()
+            ops = json.loads(src)
+            if isinstance(ops, dict):
+                ops = ops.get("operations", [ops] if len(ops) == 1 else None)
+            if not isinstance(ops, list):
+                print("ops JSON must be a list of operations", file=sys.stderr)
+                return 2
+            ids = [i for op in ops for i, _ in _op_refs(op)]
+            return _run_edit(args[0], args[1], ops, _shorthand_read(args[0], args[1], ids))
+        elif cmd == "replace-block":
+            ws, pid, bid = args[0], args[1], args[2]
+            mdx = _read_mdx(args[3])
+            read = _shorthand_read(ws, pid, [bid])
+            target = _block(read, bid)
+            if target is not None and target.get("mdx") is None:
+                print(f"error: block {bid} is unreadable (mdx null): replacing it would "
+                      "discard content you have not seen. Use delete-block if you mean "
+                      "to remove it.", file=sys.stderr)
+                return 1
+            return _run_edit(ws, pid, [{"replaceBlock": {"blockId": bid, "newMdx": mdx}}],
+                             read)
+        elif cmd == "replace-text":
+            ws, pid, bid, original, replacement = args[:5]
+            return _run_edit(ws, pid, [{"replaceText": {
+                "blockId": bid, "original": original, "replacement": replacement}}],
+                _shorthand_read(ws, pid, [bid]))
+        elif cmd == "delete-block":
+            ws, pid, bid = args[:3]
+            return _run_edit(ws, pid, [{"deleteBlock": {"blockId": bid}}],
+                             _shorthand_read(ws, pid, [bid]))
+        elif cmd == "move-block":
+            ws, pid, bid, position, anchor = args[:5]
+            return _run_edit(ws, pid, [{"moveBlock": {
+                "blockId": bid, "position": position, "anchorBlockId": anchor}}],
+                _shorthand_read(ws, pid, [bid, anchor]))
+        elif cmd == "insert-block":
+            ws, pid, position = args[:3]
+            if position in ("start", "end"):
+                anchor, src = None, args[3]
+            else:
+                anchor, src = args[3], args[4]
+            body = {"position": position, "content": _read_mdx(src)}
+            if anchor:
+                body["anchorBlockId"] = anchor
+            return _run_edit(ws, pid, [{"insertContent": body}],
+                             _shorthand_read(ws, pid, [anchor] if anchor else []))
         elif cmd == "version":
             local, remote = local_version(), remote_version()
             print(f"local:  {local or 'unknown'}")
@@ -927,6 +1510,9 @@ def main(argv: list[str]) -> int:
             return 2
     except IndexError:
         print(USAGE)
+        return 2
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
         return 2
     except CalcTreeError as e:
         print(f"error: {e}", file=sys.stderr)
