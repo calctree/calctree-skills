@@ -390,7 +390,8 @@ class UnknownOutcome(Base):
 
     def test_a_malformed_reread_never_reports_absent(self):
         read = read_of(blk("a", "A"))
-        for bad in ({}, {"blocks": [None]}, {"blocks": ["x"]}, {"blocks": [{"id": 3}]}):
+        for bad in ({}, {"blocks": [None]}, {"blocks": ["x"]}, {"blocks": [{"id": 3}]},
+                    {"blocks": [{"type": "p", "mdx": "X", "fingerprint": "f"}]}):
             g = FakeGraph(reads=[bad], edits=[refusal("WRITE_FAILED", statementsCreated=0,
                                                       blockIds=["n1"])])
             e = self.edit_fails(g, self.OPS, read)
@@ -607,6 +608,16 @@ class Cli(unittest.TestCase):
         self.assertEqual(g.edit_calls[0], [{"insertContent": {"position": "end",
                                                               "content": "Para"}}])
         self.assertIn("n1", out)
+
+    def test_a_timeout_then_a_failed_reread_says_to_read_the_page_first(self):
+        g = FakeGraph(reads=[read_of(blk("a", "A")), ct.TransportError("down")],
+                      edits=[ct.TransportError("timed out")])
+        code, _, err = self.cli(g, "delete-block", WS, PAGE, "a")
+        self.assertEqual(code, 1)
+        self.assertIn("outcome=unknown", err)
+        self.assertIn("none were returned", err)
+        self.assertIn("read it yourself first", err)
+        self.assertEqual(len(g.edit_calls), 1)
 
     def test_a_conflict_prints_the_fresh_blocks(self):
         g = FakeGraph(reads=[read_of(blk("a", "A", fp="f1")), read_of(blk("a", "A", fp="f2"))],

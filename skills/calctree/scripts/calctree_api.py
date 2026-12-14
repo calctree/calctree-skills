@@ -476,7 +476,8 @@ def page_blocks(workspace_id: str, page_id: str) -> dict:
     if not isinstance(pb, dict) or not isinstance(pb.get("blocks"), list):
         raise CalcTreeError(f"pageBlocks answered without a block list: {pb!r}")
     for b in pb["blocks"]:
-        if not isinstance(b, dict) or not isinstance(b.get("id"), (str, type(None))):
+        if not isinstance(b, dict) or "id" not in b or not isinstance(
+                b["id"], (str, type(None))):
             raise CalcTreeError(f"pageBlocks answered with a malformed block: {b!r}")
     return {"blocks": pb["blocks"], "warnings": pb.get("warnings") or []}
 
@@ -1359,8 +1360,11 @@ def _run_edit(workspace_id: str, page_id: str, operations: list[dict],
             print(f"minted ids: present={e.present_ids} absent={e.absent_ids} "
                   f"not checked={e.unchecked_ids}", file=sys.stderr)
         elif e.outcome == "unknown":
-            print("minted ids: none known (no answer came back). Check the targets in the "
-                  "page below before sending anything again.", file=sys.stderr)
+            where = ("the page below" if e.blocks is not None else
+                     "the page (it could not be read again here; read it yourself first)")
+            print(f"minted ids: none were returned, so the outcome cannot be told from "
+                  f"ids. Check the targets in {where} before sending anything again.",
+                  file=sys.stderr)
         if e.blocks is not None:
             print("page as read after the failure:", file=sys.stderr)
             before = _by_id(read)
