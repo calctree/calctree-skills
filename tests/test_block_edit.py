@@ -707,6 +707,16 @@ class Cli(unittest.TestCase):
                                 stdin='<PageReference templateId="t1" />')
         self.assertEqual(code, 1)
         self.assertIn("no statement was created", err)
+        self.assertIn("WAS applied", err)
+        self.assertIn("Do not resend", err)
+
+    def test_a_reference_shown_as_code_is_not_counted(self):
+        for mdx in ('Write `<PageReference templateId="t1" />` to embed a page.',
+                    'Example:\n\n```mdx\n<PageReference templateId="t1" />\n```'):
+            g = FakeGraph(reads=[read_of(blk("a", "A"))],
+                          edits=[{**OK, "blockIds": ["n1"]}])
+            code, _, err = self.cli(g, "insert-block", WS, PAGE, "end", "-", stdin=mdx)
+            self.assertEqual(code, 0, err)
 
     def test_a_conflict_prints_the_fresh_blocks(self):
         g = FakeGraph(reads=[read_of(blk("a", "A", fp="f1")), read_of(blk("a", "A", fp="f2"))],

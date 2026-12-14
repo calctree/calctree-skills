@@ -1067,6 +1067,8 @@ _BLOCK_RE = re.compile(
 )
 _NAME_RE = re.compile(r'\bname\s*=\s*"([^"]*)"')
 _PAGE_REFERENCE_RE = re.compile(r"<PageReference\b")
+# Code shown as text: a tag inside it is prose, not a block.
+_CODE_RE = re.compile(r"```[\s\S]*?(?:```|$)|`[^`\n]*`")
 _ATTR_FORMULA_RE = re.compile(r"""\bformula\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _FENCED_RE = re.compile(r"```[a-z]*\n([\s\S]*?)```")
 _ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=(?!=)")
@@ -1357,7 +1359,8 @@ def _expected_statements(operations: list[dict]) -> int:
     for op in operations:
         body = op[_op_kind(op)]
         mdx = body.get("content") or body.get("newMdx") or ""
-        n += len(parse_mdx_blocks(mdx)) + len(_PAGE_REFERENCE_RE.findall(mdx))
+        n += (len(parse_mdx_blocks(mdx))
+              + len(_PAGE_REFERENCE_RE.findall(_CODE_RE.sub("", mdx))))
     return n
 
 
@@ -1402,9 +1405,10 @@ def _run_edit(workspace_id: str, page_id: str, operations: list[dict],
         print(f"WARNING: {w}", file=sys.stderr)
     expected = _expected_statements(operations)
     if expected and r["statementsCreated"] == 0:
-        print(f"WARNING: the MDX holds {expected} named calculation block(s) or page "
-              "reference(s) but no statement was created: the page will not compute",
-              file=sys.stderr)
+        print(f"WARNING: the edit WAS applied (blockIds above), but the MDX holds "
+              f"{expected} named calculation block(s) or page reference(s) and no "
+              "statement was created: the page will not compute. Do not resend the "
+              "edit; fix those blocks by id.", file=sys.stderr)
         return 1
     return 0
 
