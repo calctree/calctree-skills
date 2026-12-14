@@ -1072,12 +1072,15 @@ _BACKTICKS_RE = re.compile(r"`+")
 
 
 def _strip_code(mdx: str) -> str:
-    """The MDX with its code shown as text removed, by CommonMark's rules: a fence is a
-    line opening with three or more ` or ~ and runs to a closing fence of the same
-    character at least as long (or to the end); a code span opens with a run of
-    backticks and closes at the next run of the same length, and a run with no closer
-    is literal text. A tag inside code is prose, not a block. The fenced source inside
-    a calculation block goes too; its tag stays, so it still counts."""
+    """The MDX with its code shown as text removed, so a tag inside code (prose, not a
+    block) is not counted. Fences follow CommonMark: a line opening with three or more
+    ` or ~ runs to a closing fence of the same character at least as long (or to the
+    end). Code spans are matched within one line only: a backtick run closes at the
+    next run of the same length on that line, and a run with no closer there, or one
+    escaped with a backslash, is literal. Where this differs from CommonMark (a span
+    that wraps a line) it keeps more text, so a real block is never hidden; at worst
+    a tag in a wrapped span is counted. The fenced source inside a calculation block
+    goes too; its tag stays, so it still counts."""
     kept, fence = [], ""
     for line in mdx.splitlines(keepends=True):
         m = _FENCE_RE.match(line)
@@ -1089,21 +1092,27 @@ def _strip_code(mdx: str) -> str:
         if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
             fence = m.group(1)
             continue
-        kept.append(line)
-    text = "".join(kept)
-    runs = list(_BACKTICKS_RE.finditer(text))
+        kept.append(_strip_code_spans(line))
+    return "".join(kept)
+
+
+def _strip_code_spans(line: str) -> str:
+    runs = list(_BACKTICKS_RE.finditer(line))
     out, pos, i = [], 0, 0
     while i < len(runs):
         opener = runs[i]
-        closer = next((j for j in range(i + 1, len(runs))
-                       if len(runs[j].group()) == len(opener.group())), None)
+        escaped = opener.start() > 0 and line[opener.start() - 1] == "\\"
+        closer = None if escaped else next(
+            (j for j in range(i + 1, len(runs))
+             if len(runs[j].group()) == len(opener.group())), None)
         if closer is None:
             i += 1
             continue
-        out.append(text[pos:opener.start()])
+        out.append(line[pos:opener.start()])
         pos, i = runs[closer].end(), closer + 1
-    out.append(text[pos:])
+    out.append(line[pos:])
     return "".join(out)
+
 
 _ATTR_FORMULA_RE = re.compile(r"""\bformula\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _FENCED_RE = re.compile(r"```[a-z]*\n([\s\S]*?)```")

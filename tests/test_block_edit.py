@@ -732,6 +732,10 @@ class Cli(unittest.TestCase):
                     f"Inline `x = 1` then\n\n{ref}",
                     f"```\ncode\n```\n\n{ref}",
                     f"Mid-line ``` is no fence. {ref}",
+                    f"A stray `\n\n{ref}\n\nAnother `",
+                    f"Press ` to go.\n\n{ref}\n\nUse `x`.",
+                    f"Stray ` here\n```\ncode\n```\n{ref} and `x`",
+                    f"Escaped \\` then {ref} then `",
                     '<Python name="P">\n```\nx = 1\n```\n</Python>'):
             self.assertEqual(self.insert_exit(mdx), 1, mdx)
 
