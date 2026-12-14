@@ -124,6 +124,14 @@ class SendsWhatWasRead(Base):
                     ct.edit_page_blocks(WS, PAGE, [{"replaceBlock": body}], read)
         self.assertEqual(g.edit_calls, [])
 
+    def test_replace_block_with_no_read_is_refused(self):
+        g = FakeGraph()
+        with mock.patch.object(ct, "gql", g):
+            with self.assertRaisesRegex(ValueError, "pass the read"):
+                ct.edit_page_blocks(WS, PAGE, [{"replaceBlock": {
+                    "blockId": "img", "newMdx": "New", "fingerprint": "fp"}}], None)
+        self.assertEqual(g.edit_calls, [])
+
     def test_an_op_with_no_fingerprint_is_never_sent(self):
         g = FakeGraph()
         cases = [
@@ -366,6 +374,20 @@ class UnknownOutcome(Base):
         self.assertEqual((e.code, e.outcome), (ct.TRANSPORT, "unknown"))
         self.assertEqual(e.blocks, after)
 
+    def test_a_reread_with_null_data_is_unknown_and_not_checked(self):
+        read = read_of(blk("a", "A"))
+        g = FakeGraph(edits=[refusal("WRITE_FAILED", statementsCreated=0, blockIds=["n1"])])
+
+        def gql(query, variables, timeout=None):  # {"data": null} on the re-read
+            return None if "pageBlocks" in query and "edit" not in query else g(
+                query, variables)
+        with mock.patch.object(ct, "gql", gql):
+            with self.assertRaises(ct.BlockEditError) as cm:
+                ct.edit_page_blocks(WS, PAGE, self.OPS, read)
+        e = cm.exception
+        self.assertEqual((e.outcome, e.unchecked_ids, e.blocks), ("unknown", ["n1"], None))
+        self.assertEqual(len(g.edit_calls), 1)
+
     def test_a_timeout_then_a_failed_reread_is_unknown_and_not_checked(self):
         read = read_of(blk("a", "A"))
         g = FakeGraph(reads=[ct.TransportError("timed out again")],
@@ -471,6 +493,12 @@ class Transport(unittest.TestCase):
     def test_a_5xx_without_graphql_errors_is_a_transport_failure(self):
         with self.assertRaises(ct.TransportError):
             self.call(http_error(502, b"<html>Bad gateway</html>"))
+
+    def test_an_os_error_mid_response_is_a_transport_failure(self):
+        # ssl.SSLError is an OSError that is not a ConnectionError; a plain OSError
+        # stands in for it so the test does not need a working ssl module.
+        with self.assertRaises(ct.TransportError):
+            self.call(OSError("EOF occurred in violation of protocol"))
 
     def test_a_failure_reading_an_error_body_is_a_transport_failure(self):
         err = http_error(502, b"")

@@ -1112,8 +1112,9 @@ The full sequence for programmatically creating a set of interconnected calculat
 2. **Create** each page that does not exist yet with `create_page_in_tree`. Optionally set units with `updatePage`.
 3. **Upload CSV datasets** to each page that needs them.
 4. **Wait 60 seconds** for dataset processing.
-5. **Insert MDX** with `insertMDXContent`. Titles are set automatically from the MDX
-   `name` attribute.
+5. **Insert MDX** with `insertMDXContent` into the pages created in step 2 only. Titles are
+   set automatically from the MDX `name` attribute. Inserting into a page that already has
+   its content would duplicate it; change those pages with block edits (§ 16).
 6. **Verify** that `statementsCreated` in the response matches expectations, and read back
    via the calculation query to confirm values are non-null.
 

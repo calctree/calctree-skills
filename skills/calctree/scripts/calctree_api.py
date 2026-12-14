@@ -139,7 +139,8 @@ def gql(query: str, variables: dict, timeout: int = GQL_TIMEOUT_S) -> dict:
             raise TransportError(msg, e.code) from None
         raise CalcTreeError(msg) from None
     except (urllib.error.URLError, socket.timeout, TimeoutError,
-            http.client.HTTPException, ConnectionError) as e:
+            http.client.HTTPException, OSError) as e:
+        # OSError covers ConnectionError and ssl.SSLError mid-response.
         raise TransportError(f"no answer from {GRAPH_URL}: {e}") from None
     try:
         payload = json.loads(raw)
@@ -461,8 +462,8 @@ def page_blocks(workspace_id: str, page_id: str) -> dict:
     with no marker of what holds them: their indent is not in the MDX.
     """
     d = gql(PAGE_BLOCKS_QUERY, {"workspaceId": workspace_id, "pageId": page_id})
-    pb = d.get("pageBlocks")
-    if pb is None:
+    pb = d.get("pageBlocks") if isinstance(d, dict) else None
+    if not isinstance(pb, dict):
         raise CalcTreeError(f"page {page_id} is not in workspace {workspace_id}")
     return {"blocks": pb.get("blocks") or [], "warnings": pb.get("warnings") or []}
 
@@ -547,6 +548,11 @@ def _check_guarded(operations: list[dict], read: dict | None) -> None:
                     "lists top-level blocks only, so a block inside columns cannot be "
                     "edited by id yet.")
         if kind == "replaceBlock":
+            if read is None:
+                raise ValueError(
+                    f"operation {i} (replaceBlock): pass the read the edit is based on. "
+                    "Without it the skill cannot tell whether the target is unreadable "
+                    "(mdx null), and a replace would discard content you have not seen.")
             found = index.get(body["blockId"]) or []
             if len(found) == 1 and found[0].get("mdx") is None:
                 raise ValueError(
