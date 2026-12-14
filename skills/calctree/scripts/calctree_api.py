@@ -1067,6 +1067,10 @@ _BLOCK_RE = re.compile(
 )
 _NAME_RE = re.compile(r'\bname\s*=\s*"([^"]*)"')
 _PAGE_REFERENCE_RE = re.compile(r"<PageReference\b")
+# A named opening tag of a calculation block, matched on its own so a tag that does
+# not close (a code example) cannot swallow a real block after it.
+_NAMED_OPEN_TAG_RE = re.compile(
+    rf"<(?:{TITLED_COMPONENTS})\b(?:[^>\"'{{]|\"[^\"]*\"|'[^']*'|{{[^}}]*}})*?\bname\s*=")
 _ATTR_FORMULA_RE = re.compile(r"""\bformula\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _FENCED_RE = re.compile(r"```[a-z]*\n([\s\S]*?)```")
 _ASSIGN_RE = re.compile(r"^\s*([A-Za-z_]\w*)\s*=(?!=)")
@@ -1360,7 +1364,7 @@ def _expected_statements(operations: list[dict]) -> int:
         # a false warning, never a silent pass; the server's `warnings` name a
         # reference it skipped either way.
         mdx = body.get("content") or body.get("newMdx") or ""
-        n += len(parse_mdx_blocks(mdx)) + len(_PAGE_REFERENCE_RE.findall(mdx))
+        n += len(_NAMED_OPEN_TAG_RE.findall(mdx)) + len(_PAGE_REFERENCE_RE.findall(mdx))
     return n
 
 

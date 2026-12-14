@@ -735,7 +735,11 @@ class Cli(unittest.TestCase):
                     f"Escaped \\` then {ref} then `",
                     f"`a\nb` {ref} `c`",
                     f"\\\\`code` {ref} `tail`",
-                    '<Python name="P">\n```\nx = 1\n```\n</Python>'):
+                    '<Python name="P">\n```\nx = 1\n```\n</Python>',
+                    'Use `<EquationBlock>` like this:\n\n<EquationBlock name="E">\n'
+                    '```\nE = 1\n```\n</EquationBlock>',
+                    '<Assignment formula="a = b > c" name="A" />',
+                    '<Assignment formula={x > 1} name="A" />'):
             self.assertEqual(self.insert_exit(mdx), 1, mdx)
 
     def test_a_conflict_prints_the_fresh_blocks(self):
