@@ -388,12 +388,14 @@ class UnknownOutcome(Base):
         self.assertEqual((e.outcome, e.unchecked_ids, e.blocks), ("unknown", ["n1"], None))
         self.assertEqual(len(g.edit_calls), 1)
 
-    def test_a_reread_with_no_block_list_never_reports_absent(self):
+    def test_a_malformed_reread_never_reports_absent(self):
         read = read_of(blk("a", "A"))
-        g = FakeGraph(reads=[{}], edits=[refusal("WRITE_FAILED", statementsCreated=0,
-                                                 blockIds=["n1"])])
-        e = self.edit_fails(g, self.OPS, read)
-        self.assertEqual((e.outcome, e.absent_ids, e.unchecked_ids), ("unknown", [], ["n1"]))
+        for bad in ({}, {"blocks": [None]}, {"blocks": ["x"]}, {"blocks": [{"id": 3}]}):
+            g = FakeGraph(reads=[bad], edits=[refusal("WRITE_FAILED", statementsCreated=0,
+                                                      blockIds=["n1"])])
+            e = self.edit_fails(g, self.OPS, read)
+            self.assertEqual((e.outcome, e.absent_ids, e.unchecked_ids),
+                             ("unknown", [], ["n1"]), bad)
 
     def test_a_timeout_then_a_failed_reread_is_unknown_and_not_checked(self):
         read = read_of(blk("a", "A"))

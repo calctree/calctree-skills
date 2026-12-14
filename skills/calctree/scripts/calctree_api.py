@@ -467,12 +467,17 @@ def page_blocks(workspace_id: str, page_id: str) -> dict:
     d = gql(PAGE_BLOCKS_QUERY, {"workspaceId": workspace_id, "pageId": page_id})
     if not isinstance(d, dict):
         raise CalcTreeError(f"pageBlocks answered with no data: {d!r}")
-    pb = d.get("pageBlocks")
+    if "pageBlocks" not in d:
+        raise CalcTreeError(f"the answer has no pageBlocks field: {d!r}")
+    pb = d["pageBlocks"]
     if pb is None:
         raise CalcTreeError(f"page {page_id} is not in workspace {workspace_id}")
+    # A malformed read must never count as proof that ids are absent.
     if not isinstance(pb, dict) or not isinstance(pb.get("blocks"), list):
-        # A read that lists no blocks must never count as proof that ids are absent.
         raise CalcTreeError(f"pageBlocks answered without a block list: {pb!r}")
+    for b in pb["blocks"]:
+        if not isinstance(b, dict) or not isinstance(b.get("id"), (str, type(None))):
+            raise CalcTreeError(f"pageBlocks answered with a malformed block: {b!r}")
     return {"blocks": pb["blocks"], "warnings": pb.get("warnings") or []}
 
 
@@ -1353,6 +1358,9 @@ def _run_edit(workspace_id: str, page_id: str, operations: list[dict],
         if e.block_ids:
             print(f"minted ids: present={e.present_ids} absent={e.absent_ids} "
                   f"not checked={e.unchecked_ids}", file=sys.stderr)
+        elif e.outcome == "unknown":
+            print("minted ids: none known (no answer came back). Check the targets in the "
+                  "page below before sending anything again.", file=sys.stderr)
         if e.blocks is not None:
             print("page as read after the failure:", file=sys.stderr)
             before = _by_id(read)
