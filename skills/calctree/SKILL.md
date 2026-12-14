@@ -1340,7 +1340,9 @@ blocks you sent, `warnings` (comments removed with a block appear there), and
 `statementsDeleted` for the statements of removed blocks. Settle two seconds, then read the
 `calculation` query to verify values. The CLI exits 1 when calculation blocks or page
 references created no statement, but that edit **was applied**: its `blockIds` are printed.
-Do not resend it; fix the blocks by id.
+Do not resend it; fix the blocks by id. The count reads the raw MDX, so a tag shown only
+as a code example also counts and can give this warning for nothing; the server's
+`warnings` name any reference it really skipped.
 
 A shorthand's fingerprint guards only the moment between its own read and its write. If you
 wrote the new MDX from an earlier read, pass that read's fingerprint: use `edit` with

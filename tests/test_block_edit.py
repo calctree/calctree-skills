@@ -714,17 +714,14 @@ class Cli(unittest.TestCase):
         g = FakeGraph(reads=[read_of(blk("a", "A"))], edits=[{**OK, "blockIds": ["n1"]}])
         return self.cli(g, "insert-block", WS, PAGE, "end", "-", stdin=mdx)[0]
 
-    def test_blocks_shown_as_code_are_not_counted(self):
-        ref, calc = '<PageReference templateId="t1" />', '<Assignment name="L" formula="L = 8 m" />'
-        for tag in (ref, calc):
-            for mdx in (f"Write `{tag}` to embed it.",
-                        f"Write ``{tag}`` to embed it.",
-                        f"Write `` ` {tag} `` here.",
-                        f"Example:\n\n```mdx\n{tag}\n```",
-                        f"Example:\n\n~~~\n{tag}\n~~~",
-                        f"Example:\n\n````\n```\n{tag}\n````",
-                        f"Unclosed:\n\n```\n{tag}"):
-                self.assertEqual(self.insert_exit(mdx), 0, mdx)
+    def test_a_tag_shown_as_code_counts_and_says_the_edit_applied(self):
+        # Known limit: tags are counted in the raw MDX, so a code example of one
+        # gives a false warning. It never hides a real one.
+        g = FakeGraph(reads=[read_of(blk("a", "A"))], edits=[{**OK, "blockIds": ["n1"]}])
+        code, _, err = self.cli(g, "insert-block", WS, PAGE, "end", "-",
+                                stdin='Write `<PageReference templateId="t1" />` to embed.')
+        self.assertEqual(code, 1)
+        self.assertIn("WAS applied", err)
 
     def test_a_real_block_beside_code_still_counts(self):
         ref = '<PageReference templateId="t1" />'
@@ -736,6 +733,8 @@ class Cli(unittest.TestCase):
                     f"Press ` to go.\n\n{ref}\n\nUse `x`.",
                     f"Stray ` here\n```\ncode\n```\n{ref} and `x`",
                     f"Escaped \\` then {ref} then `",
+                    f"`a\nb` {ref} `c`",
+                    f"\\\\`code` {ref} `tail`",
                     '<Python name="P">\n```\nx = 1\n```\n</Python>'):
             self.assertEqual(self.insert_exit(mdx), 1, mdx)
 
