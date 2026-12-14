@@ -388,6 +388,13 @@ class UnknownOutcome(Base):
         self.assertEqual((e.outcome, e.unchecked_ids, e.blocks), ("unknown", ["n1"], None))
         self.assertEqual(len(g.edit_calls), 1)
 
+    def test_a_reread_with_no_block_list_never_reports_absent(self):
+        read = read_of(blk("a", "A"))
+        g = FakeGraph(reads=[{}], edits=[refusal("WRITE_FAILED", statementsCreated=0,
+                                                 blockIds=["n1"])])
+        e = self.edit_fails(g, self.OPS, read)
+        self.assertEqual((e.outcome, e.absent_ids, e.unchecked_ids), ("unknown", [], ["n1"]))
+
     def test_a_timeout_then_a_failed_reread_is_unknown_and_not_checked(self):
         read = read_of(blk("a", "A"))
         g = FakeGraph(reads=[ct.TransportError("timed out again")],
@@ -493,6 +500,11 @@ class Transport(unittest.TestCase):
     def test_a_5xx_without_graphql_errors_is_a_transport_failure(self):
         with self.assertRaises(ct.TransportError):
             self.call(http_error(502, b"<html>Bad gateway</html>"))
+
+    def test_a_json_body_that_is_not_an_object_is_a_transport_failure(self):
+        for body in (b"null", b"[]", b'"ok"'):
+            with self.assertRaises(ct.TransportError):
+                self.call([FakeResponse(body)])
 
     def test_an_os_error_mid_response_is_a_transport_failure(self):
         # ssl.SSLError is an OSError that is not a ConnectionError; a plain OSError

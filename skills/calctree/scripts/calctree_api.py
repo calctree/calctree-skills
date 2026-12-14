@@ -147,6 +147,9 @@ def gql(query: str, variables: dict, timeout: int = GQL_TIMEOUT_S) -> dict:
     except (ValueError, TypeError):
         raise TransportError(
             f"the answer from {GRAPH_URL} is not JSON: {raw[:200]!r}") from None
+    if not isinstance(payload, dict):
+        raise TransportError(
+            f"the answer from {GRAPH_URL} is not a JSON object: {raw[:200]!r}")
     errors = payload.get("errors")
     if errors:
         raise _graphql_error(errors)
@@ -462,10 +465,15 @@ def page_blocks(workspace_id: str, page_id: str) -> dict:
     with no marker of what holds them: their indent is not in the MDX.
     """
     d = gql(PAGE_BLOCKS_QUERY, {"workspaceId": workspace_id, "pageId": page_id})
-    pb = d.get("pageBlocks") if isinstance(d, dict) else None
-    if not isinstance(pb, dict):
+    if not isinstance(d, dict):
+        raise CalcTreeError(f"pageBlocks answered with no data: {d!r}")
+    pb = d.get("pageBlocks")
+    if pb is None:
         raise CalcTreeError(f"page {page_id} is not in workspace {workspace_id}")
-    return {"blocks": pb.get("blocks") or [], "warnings": pb.get("warnings") or []}
+    if not isinstance(pb, dict) or not isinstance(pb.get("blocks"), list):
+        # A read that lists no blocks must never count as proof that ids are absent.
+        raise CalcTreeError(f"pageBlocks answered without a block list: {pb!r}")
+    return {"blocks": pb["blocks"], "warnings": pb.get("warnings") or []}
 
 
 def _op_kind(op: dict) -> str:
