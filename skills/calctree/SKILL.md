@@ -1232,6 +1232,45 @@ statement created this way computes and is readable, but does not appear on the 
 the user must see goes through `insertMDXContent` instead, which creates both. Use
 `createOrUpdateCalculation` to *edit* statements that already have body nodes.
 
+### Desktop app vs web app — which half of a connection works where
+
+This split decides what a connection-driven page can be, and it is not obvious from the API.
+
+| | Define the connection node | Scan, connect, sync |
+|---|---|---|
+| **API / headless** | yes | no |
+| **Web app** | yes | **no** |
+| **Desktop app** | yes | yes |
+
+**Defining a connection is just writing a statement.** It is an ordinary statement in the
+calculation graph, so `createOrUpdateCalculation` creates one from any machine with no host
+application and no desktop app anywhere in the picture. It persists, reads back, validates its
+formula and reports `errors: []` — all with nothing to connect to. A whole library of
+connection pages can be authored and pushed headlessly.
+
+**Only the desktop app can actually connect.** It is the only client that registers the
+connections plugin; the web app never registers it at all, so there is no scan, no connect and
+no sync there — not a permissions failure, the capability is simply absent. The desktop app is
+Windows-only and reaches the host application over COM through its own embedded Python.
+
+**So a freshly created connection node has a value of nothing until someone opens that page in
+the desktop app.** The `scope` field is the cache of the last sync, and it is **per page**: a
+page rebuilt from the same MDX starts empty again, and syncing one page does not sync another
+that reads the same table.
+
+Three consequences worth designing for:
+
+- **A page must degrade honestly.** Guard every connection read with `except NameError`, and
+  decide deliberately what an unsynced page shows. Falling back to plausible nominal values
+  makes a never-connected page compute instead of showing a column of zeros — but then the page
+  must say on its face that it is not connected, or a reader cannot tell live data from a
+  placeholder.
+- **An unsynced page is not an error state.** It computes, renders and prints. The difference
+  between live and stale is invisible unless the page makes it visible.
+- **A connection page cannot be a browser-only shared page.** A visitor's browser cannot reach
+  the host application, so what they would see is whatever was cached at the last desktop sync.
+  Treat these as desktop templates, not as public share pages.
+
 ### The `connection` engine
 
 A connection node is a statement with `engine: "connection"` whose formula is JSON:
