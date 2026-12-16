@@ -902,6 +902,25 @@ Plots:
   cannot predict when authoring MDX. So set your own (`ctconfig.plot_prefix = "beam"`) and
   reference the first image as `beam1`, otherwise the image mention cannot resolve.
 - End with `plt.show()`. A bare `fig` emits nothing.
+- **A named figure is the better route, and it changes the mention.** A static matplotlib figure
+  is stored as `{plot_prefix}{n}` — hence the trailing `1`. A `matplotlib.animation.Animation`
+  is stored under its **module-level variable name instead**, with no number, and needs neither
+  `plot_prefix` nor `plt.show()`:
+
+  ```python
+  anim = FuncAnimation(fig, lambda i: None, frames=1)
+  plt.close(fig)          # or a duplicate numbered static is emitted too
+  _Beam_section = anim    # the image value is named _Beam_section
+  ```
+
+  The mention then uses the **raw variable as `key` and a prettified title as `value`**:
+
+  ```
+  <Mention key="_Beam_section" value="Beam section" variableType="image" />
+  ```
+
+  A mention whose key names a value that does not exist is dropped by the importer entirely —
+  no error, no image, and nothing in the body to show where it went.
 
 Only libraries pre-installed in the environment can be imported; imports are checked before
 execution. The engineering set includes `numpy`, `pandas`, `scipy`, `sympy`, `matplotlib`,
@@ -1213,6 +1232,48 @@ statement created this way computes and is readable, but does not appear on the 
 the user must see goes through `insertMDXContent` instead, which creates both. Use
 `createOrUpdateCalculation` to *edit* statements that already have body nodes.
 
+### Desktop app vs web app — which half of a connection works where
+
+This split decides what a connection-driven page can be, and it is not obvious from the API.
+
+| | Define the connection node | Scan, connect, sync the connection |
+|---|---|---|
+| **API / headless** | yes | no |
+| **Web app** | yes | **no** |
+| **Desktop app** | yes | yes |
+
+**Defining a connection is just writing a statement.** It is an ordinary statement in the
+calculation graph, so `createOrUpdateCalculation` creates one from any machine with no host
+application and no desktop app anywhere in the picture. It persists, reads back, validates its
+formula and reports `errors: []` — all with nothing to connect to. A whole library of
+connection pages can be authored and pushed headlessly.
+
+**Only the desktop app can actually connect.** It is the only client that registers the
+connections plugin; the web app never registers it at all, so it cannot scan, connect, or sync
+a connection — not a permissions failure, the capability is simply absent. The desktop app is
+Windows-only and reaches the host application over COM through its own embedded Python.
+
+**So a freshly created connection node holds nothing until someone opens that page in the
+desktop app and syncs the connection.** Note this is *connection* sync — the user-facing action
+against the external program — and has nothing to do with the platform's own page/document sync.
+The `scope` field caches the last connection sync and it is **per connection node**: a page
+rebuilt from the same MDX starts empty again, and syncing the connection on one page does not
+populate another page that reads the same table.
+
+Three consequences worth designing for:
+
+- **A page must degrade honestly.** Guard every connection read with `except NameError`, and
+  decide deliberately what the page shows before its first connection sync. Falling back to
+  plausible nominal values makes it compute instead of showing a column of zeros — but then the page
+  must say on its face that it is not connected, or a reader cannot tell live data from a
+  placeholder.
+- **A page whose connection has never been synced is not an error state.** It computes, renders
+  and prints exactly like a connected one. The difference between live and stale data is
+  invisible unless the page makes it visible.
+- **A connection page cannot be a browser-only shared page.** A visitor's browser cannot reach
+  the host application, so they would see whatever was cached by the last connection sync on a desktop client.
+  Treat these as desktop templates, not as public share pages.
+
 ### The `connection` engine
 
 A connection node is a statement with `engine: "connection"` whose formula is JSON:
@@ -1233,7 +1294,7 @@ A connection node is a statement with `engine: "connection"` whose formula is JS
 
 `inputs`, `script` and `scope` are **required** — omitting them fails with
 `ConnectionFormulaError: Failed to parse connection formula`, and the message does not say
-which key is missing. `scope` caches the last sync as `[[name, {name, value, type}]]` where
+which key is missing. `scope` caches the last connection sync as `[[name, {name, value, type}]]` where
 `value` is a JSON **string**; send `[]` and let the app repopulate it.
 
 For CSI products (ETABS, SAP2000, SAFE, CSiBridge) the variable config key is `tableKey`, and
@@ -1243,6 +1304,77 @@ the value arrives as an array of row dicts with **every field stringified**. For
 Observed: the node's `script` field does not reliably export its assignments to page scope,
 despite the inline comment saying it does. The **variable** does. Put the table in a variable
 and do the work in a separate `python` statement that reads it.
+
+**A connection statement cannot be authored in MDX.** There is no MDX element for it, the same
+as a dataset statement. So a connection-driven page is a two-stage write, and the order is
+load-bearing:
+
+1. `insertMDXContent` — the whole page except the connection node.
+2. `createOrUpdateCalculation` — append the `connection` statement.
+
+Reversed, the MDX statements are silently clobbered: the insert still reports a
+`statementsCreated` count and empty `warnings`, the body nodes exist, and every mention renders
+`undefined`. Verify by counting statements in the `calculation` query, never by trusting the
+insert response.
+
+**The append is eventually consistent, and a false negative is expensive.** Reading the
+calculation back immediately after `createOrUpdateCalculation` can report the statement absent
+on a write that succeeded. Acting on that — retrying — adds a SECOND connection statement,
+which then exports every variable twice and nulls all of them. Poll for a few seconds before
+concluding anything:
+
+```python
+for _ in range(6):
+    time.sleep(4)
+    stmts = get_page_context(ws, page_id)["statements"]
+    if any(s["statementId"] == sid for s in stmts):
+        break
+```
+
+**`deleteStatement` takes a required `revisionId`, and the `~` latest-sentinel silently does
+nothing.** It returns success and the statement stays. If a page ends up with a duplicate
+statement, rebuilding the page is more reliable than deleting one.
+
+#### Host-app tables: units, columns and rows
+
+Three things about CSI tables that each produce a plausible, wrong page.
+
+**Values arrive in the MODEL's database units, unscaled.** There is no normalisation. On a model
+saved in N-mm a storey height arrives as `3000`, not `3`, and an axial force as `5105721.6` N.
+The adapter cannot tell you which units those are, so the page has to be told — a selector whose
+value is the scale factor works well:
+
+```
+model_len_unit = ctselect([[0.001,"mm"],[0.01,"cm"],[1,"m"],[0.0254,"in"],[0.3048,"ft"]], 0.001)
+h = h_raw * number(model_len_unit) * (1 m)
+```
+
+Getting this wrong is a factor-of-1000 error that still looks like a believable number. Periods
+and dimensionless ratios (drift ratio, mass participation) are unaffected.
+
+**Do not guess table keys or column names — ask the host application.** For ETABS:
+
+```
+SapModel.DatabaseTables.GetAvailableTables(ref n, ref keys, ref names, ref importable)
+SapModel.DatabaseTables.GetAllFieldsInTable(key, ref version, ref n,
+                                            ref fieldKey, ref fieldName,
+                                            ref description, ref units, ref importable)
+```
+
+Note `GetAllFieldsInTable` takes **eight** arguments; a seven-argument call does not resolve.
+Real keys include `Story Definitions`, `Story Drifts`, `Story Forces`,
+`Story Max Over Avg Displacements`, `Modal Periods And Frequencies`,
+`Modal Participating Mass Ratios`, `Modal Participation Factors`,
+`Load Combination Definitions`.
+
+**A results table carries every output case, and often both ends of each member.** `Story Forces`
+on a 4-storey model with 8 combinations is 112 rows — 4 storeys x 8 cases x {Top, Bottom}.
+Aggregating the raw list mixes load cases and counts each level twice. Filter to one location
+and one case (or take a per-storey maximum) before doing anything with it.
+
+**No CSI table carries the model name.** A page can report connected / not connected, but it
+cannot name the model it read, so "is this the model I think it is" has to be answered another
+way.
 
 ### Python statement sandbox
 
@@ -1255,6 +1387,13 @@ try:
 except NameError:
     rows = []
 ```
+
+**A function does not cross between Python statements.** Only module-level VALUES are passed
+between cells. A helper defined in one cell and called from another fails live with
+`name '_draw_x' is not defined` while every offline check passes, because no offline gate runs
+the Python. Define and call in the same cell. The same applies to lists: a Python list leaves
+the cell as a page value and comes back as a matrix, so keep per-row data inside the cell that
+produced it and export only scalars.
 
 ### Template source
 
