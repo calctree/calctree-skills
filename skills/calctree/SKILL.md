@@ -1236,7 +1236,7 @@ the user must see goes through `insertMDXContent` instead, which creates both. U
 
 This split decides what a connection-driven page can be, and it is not obvious from the API.
 
-| | Define the connection node | Scan, connect, sync |
+| | Define the connection node | Scan, connect, sync the connection |
 |---|---|---|
 | **API / headless** | yes | no |
 | **Web app** | yes | **no** |
@@ -1249,26 +1249,29 @@ formula and reports `errors: []` — all with nothing to connect to. A whole lib
 connection pages can be authored and pushed headlessly.
 
 **Only the desktop app can actually connect.** It is the only client that registers the
-connections plugin; the web app never registers it at all, so there is no scan, no connect and
-no sync there — not a permissions failure, the capability is simply absent. The desktop app is
+connections plugin; the web app never registers it at all, so it cannot scan, connect, or sync
+a connection — not a permissions failure, the capability is simply absent. The desktop app is
 Windows-only and reaches the host application over COM through its own embedded Python.
 
-**So a freshly created connection node has a value of nothing until someone opens that page in
-the desktop app.** The `scope` field is the cache of the last sync, and it is **per page**: a
-page rebuilt from the same MDX starts empty again, and syncing one page does not sync another
-that reads the same table.
+**So a freshly created connection node holds nothing until someone opens that page in the
+desktop app and syncs the connection.** Note this is *connection* sync — the user-facing action
+against the external program — and has nothing to do with the platform's own page/document sync.
+The `scope` field caches the last connection sync and it is **per connection node**: a page
+rebuilt from the same MDX starts empty again, and syncing the connection on one page does not
+populate another page that reads the same table.
 
 Three consequences worth designing for:
 
 - **A page must degrade honestly.** Guard every connection read with `except NameError`, and
-  decide deliberately what an unsynced page shows. Falling back to plausible nominal values
-  makes a never-connected page compute instead of showing a column of zeros — but then the page
+  decide deliberately what the page shows before its first connection sync. Falling back to
+  plausible nominal values makes it compute instead of showing a column of zeros — but then the page
   must say on its face that it is not connected, or a reader cannot tell live data from a
   placeholder.
-- **An unsynced page is not an error state.** It computes, renders and prints. The difference
-  between live and stale is invisible unless the page makes it visible.
+- **A page whose connection has never been synced is not an error state.** It computes, renders
+  and prints exactly like a connected one. The difference between live and stale data is
+  invisible unless the page makes it visible.
 - **A connection page cannot be a browser-only shared page.** A visitor's browser cannot reach
-  the host application, so what they would see is whatever was cached at the last desktop sync.
+  the host application, so they would see whatever was cached by the last connection sync on a desktop client.
   Treat these as desktop templates, not as public share pages.
 
 ### The `connection` engine
@@ -1291,7 +1294,7 @@ A connection node is a statement with `engine: "connection"` whose formula is JS
 
 `inputs`, `script` and `scope` are **required** — omitting them fails with
 `ConnectionFormulaError: Failed to parse connection formula`, and the message does not say
-which key is missing. `scope` caches the last sync as `[[name, {name, value, type}]]` where
+which key is missing. `scope` caches the last connection sync as `[[name, {name, value, type}]]` where
 `value` is a JSON **string**; send `[]` and let the app repopulate it.
 
 For CSI products (ETABS, SAP2000, SAFE, CSiBridge) the variable config key is `tableKey`, and
