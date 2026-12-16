@@ -902,6 +902,25 @@ Plots:
   cannot predict when authoring MDX. So set your own (`ctconfig.plot_prefix = "beam"`) and
   reference the first image as `beam1`, otherwise the image mention cannot resolve.
 - End with `plt.show()`. A bare `fig` emits nothing.
+- **A named figure is the better route, and it changes the mention.** A static matplotlib figure
+  is stored as `{plot_prefix}{n}` — hence the trailing `1`. A `matplotlib.animation.Animation`
+  is stored under its **module-level variable name instead**, with no number, and needs neither
+  `plot_prefix` nor `plt.show()`:
+
+  ```python
+  anim = FuncAnimation(fig, lambda i: None, frames=1)
+  plt.close(fig)          # or a duplicate numbered static is emitted too
+  _Beam_section = anim    # the image value is named _Beam_section
+  ```
+
+  The mention then uses the **raw variable as `key` and a prettified title as `value`**:
+
+  ```
+  <Mention key="_Beam_section" value="Beam section" variableType="image" />
+  ```
+
+  A mention whose key names a value that does not exist is dropped by the importer entirely —
+  no error, no image, and nothing in the body to show where it went.
 
 Only libraries pre-installed in the environment can be imported; imports are checked before
 execution. The engineering set includes `numpy`, `pandas`, `scipy`, `sympy`, `matplotlib`,
@@ -1244,6 +1263,77 @@ Observed: the node's `script` field does not reliably export its assignments to 
 despite the inline comment saying it does. The **variable** does. Put the table in a variable
 and do the work in a separate `python` statement that reads it.
 
+**A connection statement cannot be authored in MDX.** There is no MDX element for it, the same
+as a dataset statement. So a connection-driven page is a two-stage write, and the order is
+load-bearing:
+
+1. `insertMDXContent` — the whole page except the connection node.
+2. `createOrUpdateCalculation` — append the `connection` statement.
+
+Reversed, the MDX statements are silently clobbered: the insert still reports a
+`statementsCreated` count and empty `warnings`, the body nodes exist, and every mention renders
+`undefined`. Verify by counting statements in the `calculation` query, never by trusting the
+insert response.
+
+**The append is eventually consistent, and a false negative is expensive.** Reading the
+calculation back immediately after `createOrUpdateCalculation` can report the statement absent
+on a write that succeeded. Acting on that — retrying — adds a SECOND connection statement,
+which then exports every variable twice and nulls all of them. Poll for a few seconds before
+concluding anything:
+
+```python
+for _ in range(6):
+    time.sleep(4)
+    stmts = get_page_context(ws, page_id)["statements"]
+    if any(s["statementId"] == sid for s in stmts):
+        break
+```
+
+**`deleteStatement` takes a required `revisionId`, and the `~` latest-sentinel silently does
+nothing.** It returns success and the statement stays. If a page ends up with a duplicate
+statement, rebuilding the page is more reliable than deleting one.
+
+#### Host-app tables: units, columns and rows
+
+Three things about CSI tables that each produce a plausible, wrong page.
+
+**Values arrive in the MODEL's database units, unscaled.** There is no normalisation. On a model
+saved in N-mm a storey height arrives as `3000`, not `3`, and an axial force as `5105721.6` N.
+The adapter cannot tell you which units those are, so the page has to be told — a selector whose
+value is the scale factor works well:
+
+```
+model_len_unit = ctselect([[0.001,"mm"],[0.01,"cm"],[1,"m"],[0.0254,"in"],[0.3048,"ft"]], 0.001)
+h = h_raw * number(model_len_unit) * (1 m)
+```
+
+Getting this wrong is a factor-of-1000 error that still looks like a believable number. Periods
+and dimensionless ratios (drift ratio, mass participation) are unaffected.
+
+**Do not guess table keys or column names — ask the host application.** For ETABS:
+
+```
+SapModel.DatabaseTables.GetAvailableTables(ref n, ref keys, ref names, ref importable)
+SapModel.DatabaseTables.GetAllFieldsInTable(key, ref version, ref n,
+                                            ref fieldKey, ref fieldName,
+                                            ref description, ref units, ref importable)
+```
+
+Note `GetAllFieldsInTable` takes **eight** arguments; a seven-argument call does not resolve.
+Real keys include `Story Definitions`, `Story Drifts`, `Story Forces`,
+`Story Max Over Avg Displacements`, `Modal Periods And Frequencies`,
+`Modal Participating Mass Ratios`, `Modal Participation Factors`,
+`Load Combination Definitions`.
+
+**A results table carries every output case, and often both ends of each member.** `Story Forces`
+on a 4-storey model with 8 combinations is 112 rows — 4 storeys x 8 cases x {Top, Bottom}.
+Aggregating the raw list mixes load cases and counts each level twice. Filter to one location
+and one case (or take a per-storey maximum) before doing anything with it.
+
+**No CSI table carries the model name.** A page can report connected / not connected, but it
+cannot name the model it read, so "is this the model I think it is" has to be answered another
+way.
+
 ### Python statement sandbox
 
 `globals()` is blocked — `Disallowed use of function: globals`. To read a variable that may not
@@ -1255,6 +1345,13 @@ try:
 except NameError:
     rows = []
 ```
+
+**A function does not cross between Python statements.** Only module-level VALUES are passed
+between cells. A helper defined in one cell and called from another fails live with
+`name '_draw_x' is not defined` while every offline check passes, because no offline gate runs
+the Python. Define and call in the same cell. The same applies to lists: a Python list leaves
+the cell as a page value and comes back as a matrix, so keep per-row data inside the cell that
+produced it and export only scalars.
 
 ### Template source
 
