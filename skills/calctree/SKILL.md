@@ -1434,16 +1434,20 @@ a real `createComment`.
 ### Anchoring the comment to a block
 
 To pin the comment to a specific block rather than the page as a whole, put a `ctAnchor`
-property on the **first node** of the comment's `contentRich`:
+property on the **first node** of the comment's `contentRich`. `contentRich` is a bare
+array of nodes, the same shape the AI review writes:
 
 ```json
-{
-  "type": "doc",
-  "content": [
-    { "type": "p", "ctAnchor": { "blockId": "<block id>" }, "children": [{ "text": "your note" }] }
-  ]
-}
+[
+  { "type": "p", "ctAnchor": { "blockId": "<block id>" }, "children": [{ "text": "your note" }] }
+]
 ```
+
+Do **not** wrap it as `{ "type": "doc", "content": [...] }`. The API accepts that, stores it,
+and reads it back with your `ctAnchor` intact, but the editor only looks for the anchor on the
+first element of an array, so the comment never gets a highlight or a comment card. Confirmed
+on a live page: two comments sent in the wrapped shape, each with a valid `pageBlocks` id,
+showed nothing at all after the page was opened repeatedly.
 
 `<block id>` is the id `pageBlocks` lists (§16) — **not** the calculation's `statementId`.
 They look similar and both pass as a plain string, so a wrong one fails silently: the write
@@ -1455,16 +1459,13 @@ and use the `id` it returns for the block you mean.
 
 Three real limits, not implementation details to work around:
 
-- **Whether the highlight ever appears at all is unconfirmed for a manually-created comment.**
-  Tech's description is that the anchor is applied client-side by the next person with edit
-  access who opens the page. That held for a finding created by a real AI review. It did
-  **not** hold on a live page a human then opened repeatedly: two comments created exactly
-  this way (correct `ctAnchor`, confirmed unresolved and correctly stored via `discussions`/
-  `comments`) rendered no highlight, no comment card and no review lock at all. The
-  difference may be that the AI-review path writes to the live document some other way (a
-  Yjs update, not just the `Comment` row) that a bare `createComment` never touches — this is
-  a guess, not a finding. Reported to tech; treat "it will render" as unconfirmed for anything
-  other than a real AI-review finding until that's resolved.
+- **The highlight does not appear until someone with edit access opens the page.** The API
+  only stores the comment; the editor of the next person who can edit the page reads
+  `ctAnchor` and adds the highlight, exactly as it does for an AI review's findings. A
+  Viewer opening the page does not trigger it, and there is no server-side step you can call.
+  A script that creates an anchored comment and immediately reads the page back will not see
+  it rendered anywhere yet. The highlight is added once per discussion: if an editor later
+  removes it, it does not come back.
 - **The highlight covers the whole block.** Anchoring to a sub-block text range needs a Yjs
   relative position, which this path does not produce.
 - **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
@@ -1478,10 +1479,12 @@ query($w: ID!, $doc: ID!) { discussions(workspaceId: $w, documentId: $doc) { id 
 
 `documentId` is the page id. `page(workspaceId, id) { discussions }` does **not** work —
 it returns null; discussions are only reachable through the top-level `discussions` query.
-The nested `comments` field on that same query is unreliable immediately after a write (it
-can come back `[]` even though the comment exists) — read a comment directly instead:
+The nested `comments` field on that same query is unreliable (it can come back `[]` even
+though the comment exists, well after the write) — list a discussion's comments, or read one
+by id, through the top-level queries instead:
 
 ```graphql
+query($w: ID!, $d: ID!) { comments(workspaceId: $w, discussionId: $d) { id createdAt contentRich } }
 query($w: ID!, $d: ID!, $id: ID!) { comment(workspaceId: $w, discussionId: $d, id: $id) { id contentRich } }
 ```
 

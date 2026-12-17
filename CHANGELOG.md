@@ -9,13 +9,17 @@ In Claude Code, run `/plugin marketplace update calctree`.
 
 ## 1.4.1
 
-Corrects a claim shipped in 1.4.0: that a `ctAnchor`-anchored comment renders once an editor
-next opens the page. **That was only ever confirmed for a finding created by a real AI
-review.** A direct repro on a live page — two comments created with `createDiscussion` +
-`createComment`, correct `ctAnchor`, confirmed stored and unresolved via `discussions`/
-`comments` — rendered no highlight, no comment card and no review lock at all after being
-opened repeatedly in the app. Whether a manually-created anchored comment ever renders is now
-documented as unconfirmed, not settled.
+Fixes the anchored-comment example shipped in 1.4.0, which never showed on the page.
+
+- **`contentRich` is a bare array of nodes.** 1.4.0 showed it wrapped as
+  `{ "type": "doc", "content": [...] }`. The API accepts and stores that shape, but the editor
+  only reads `ctAnchor` from the first element of an array, so a comment sent that way gets no
+  highlight and no comment card. Send `[{ "type": "p", "ctAnchor": {...}, "children": [...] }]`,
+  the same shape the AI review writes.
+- **The highlight is added by the next person with edit access who opens the page**, for your
+  comments exactly as for the AI review's. A Viewer opening it does not add it.
+- **List a discussion's comments with the top-level `comments` query.** The nested `comments`
+  field on `discussions` can return `[]` long after the write, not just immediately after it.
 
 ## 1.4.0
 
