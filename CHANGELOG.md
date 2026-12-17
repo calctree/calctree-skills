@@ -7,6 +7,16 @@ Get the latest zip from
 [releases/latest/download/calctree.zip](https://github.com/calctree/calctree-skills/releases/latest/download/calctree.zip).
 In Claude Code, run `/plugin marketplace update calctree`.
 
+## 1.4.1
+
+Corrects a claim shipped in 1.4.0: that a `ctAnchor`-anchored comment renders once an editor
+next opens the page. **That was only ever confirmed for a finding created by a real AI
+review.** A direct repro on a live page — two comments created with `createDiscussion` +
+`createComment`, correct `ctAnchor`, confirmed stored and unresolved via `discussions`/
+`comments` — rendered no highlight, no comment card and no review lock at all after being
+opened repeatedly in the app. Whether a manually-created anchored comment ever renders is now
+documented as unconfirmed, not settled.
+
 ## 1.4.0
 
 Attach a review-note comment to a specific block, and trigger CalcTree's AI review itself,
