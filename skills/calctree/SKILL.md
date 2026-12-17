@@ -1402,3 +1402,97 @@ runs, so the page is unchanged.
   in the fresh read.
 - **Several clients at once**: a fingerprint protects up to the moment the edit reads the
   page. An edit another client makes after that is merged, not refused.
+
+## 17. Review notes: anchoring a comment to a block
+
+A `Discussion` is the comment thread you see in the editor; a `Comment` is one message in it.
+Both exist in the GraphQL schema and are creatable through it, confirmed working against the
+live API (2026-12-17). This is how the in-app AI review attaches its findings to a specific
+block, and the same path works for a human- or script-authored note.
+
+### Creating one
+
+```graphql
+mutation($w: ID!, $i: CreateDiscussionInput!) { createDiscussion(workspaceId: $w, input: $i) { id } }
+mutation($w: ID!, $i: CreateCommentInput!)    { createComment(workspaceId: $w, input: $i) { id } }
+```
+
+Both take `workspaceId` as its own top-level argument **and again inside the input** — easy
+to miss, since most other mutations here take one or the other, not both. Mint the discussion
+and comment ids yourself (nanoid), same as a statement id.
+
+`CreateDiscussionInput` wants `{id, workspaceId, documentId, documentContent}` — `documentId`
+is the **page id**, and `documentContent` is a short free-text label for the thread, not the
+note itself. Leave `isAiGenerated` and `reviewBrief` out: setting `reviewBrief` on a
+discussion you did not get from a real AI review is refused with `REVIEW_BRIEF_REFUSED`
+("Only a CalcTree AI review takes a brief").
+
+The note itself is the first comment, created in a separate call. Passing a `comments` array
+inside `CreateDiscussionInput` is accepted but silently creates nothing — always follow with
+a real `createComment`.
+
+### Anchoring the comment to a block
+
+To pin the comment to a specific block rather than the page as a whole, put a `ctAnchor`
+property on the **first node** of the comment's `contentRich`:
+
+```json
+{
+  "type": "doc",
+  "content": [
+    { "type": "p", "ctAnchor": { "blockId": "<block id>" }, "children": [{ "text": "your note" }] }
+  ]
+}
+```
+
+`<block id>` is the same id `pageBlocks` lists and `editPageBlocks` targets (§16) — a
+calculation statement's `statementId` works directly. This round-trips exactly as written:
+read the comment back and `contentRich` carries the same `ctAnchor`.
+
+Three real limits, not implementation details to work around:
+
+- **The highlight does not appear until an editor opens the page.** The anchor is applied
+  client-side by the next person with edit access who loads it — there is no server-side
+  render step you can trigger from the API. A script that creates an anchored comment and
+  immediately reads the page back will not see it rendered anywhere yet.
+- **The highlight covers the whole block.** Anchoring to a sub-block text range needs a Yjs
+  relative position, which this path does not produce.
+- **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
+  discussion only once its note is no longer useful to surface.
+
+### Reading discussions back
+
+```graphql
+query($w: ID!, $doc: ID!) { discussions(workspaceId: $w, documentId: $doc) { id documentContent isResolved comments { id contentRich } } }
+```
+
+`documentId` is the page id. `page(workspaceId, id) { discussions }` does **not** work —
+it returns null; discussions are only reachable through the top-level `discussions` query.
+The nested `comments` field on that same query is unreliable immediately after a write (it
+can come back `[]` even though the comment exists) — read a comment directly instead:
+
+```graphql
+query($w: ID!, $d: ID!, $id: ID!) { comment(workspaceId: $w, discussionId: $d, id: $id) { id contentRich } }
+```
+
+### Deleting
+
+`createDiscussion`, `createComment`, `deleteDiscussion` and `deleteComment` all return a bare
+`...Correlation` type (just `id`, same pattern as `deletePage` in §15) — select a subfield or
+the mutation fails GraphQL validation with no indication it's about your selection set.
+`deleteDiscussion` takes `workspaceId`, `documentId` **and** `id` — all three, not just `id`.
+
+A discussion whose `documentContent` starts with `review:calctree-ai:` is a real AI-review
+row and cannot be deleted at all — `deleteDiscussion` refuses with
+`REVIEW_DISCUSSION_IMMUTABLE`. Close it instead with
+`updateDiscussion(workspaceId, documentId, id, input: {isResolved: true})`. Do not create a
+discussion with that prefix yourself outside of an actual review.
+
+### Still unconfirmed
+
+Starting the AI-powered review itself is not in GraphQL — it is believed to be a REST call
+to the AI service (`POST /api/ai-review` with `{workspaceId, pageId, discussionId}`, the
+`discussionId` pointing at a `review:calctree-ai:pending:<roundId>` row, streamed back as
+server-sent events ending in a `data-aiReviewVerdict` part). This is unverified: the host it
+runs on did not resolve from the environment this was checked from. Confirm the host before
+relying on it.

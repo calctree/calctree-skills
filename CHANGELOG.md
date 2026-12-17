@@ -7,6 +7,26 @@ Get the latest zip from
 [releases/latest/download/calctree.zip](https://github.com/calctree/calctree-skills/releases/latest/download/calctree.zip).
 In Claude Code, run `/plugin marketplace update calctree`.
 
+## 1.4.0
+
+Attach a review-note comment to a specific block via the API, confirmed against the live
+service.
+
+- **`ctAnchor` pins a comment to a block.** Put `{blockId: "<id>"}` on the first node of a
+  `createComment`'s `contentRich` to anchor it, using the same block id `pageBlocks` and
+  `editPageBlocks` already use. The highlight only renders once an editor next opens the
+  page, covers the whole block, and is dropped if the block is gone or the discussion is
+  resolved.
+- **`createDiscussion`/`createComment` gotchas**: `workspaceId` is required both as its own
+  argument and again inside the input; `page(){discussions}` returns null, use the
+  top-level `discussions(workspaceId, documentId)` query; a discussion's `documentContent`
+  starting with `review:calctree-ai:` marks a real AI-review row that `deleteDiscussion`
+  refuses to remove (`REVIEW_DISCUSSION_IMMUTABLE`) — close it with
+  `updateDiscussion(isResolved: true)` instead.
+- Starting an AI review itself via a REST call is believed to exist but is **not yet
+  confirmed** against a live host from this skill's test environment — not documented as a
+  supported path until that's verified.
+
 ## 1.3.0
 
 Edit a page by block id instead of rebuilding it. Needs the pages API's `pageBlocks` and
