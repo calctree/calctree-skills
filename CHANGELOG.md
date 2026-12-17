@@ -7,6 +7,30 @@ Get the latest zip from
 [releases/latest/download/calctree.zip](https://github.com/calctree/calctree-skills/releases/latest/download/calctree.zip).
 In Claude Code, run `/plugin marketplace update calctree`.
 
+## 1.4.0
+
+Attach a review-note comment to a specific block, and trigger CalcTree's AI review itself,
+both via the API — confirmed end to end against the live service.
+
+- **`ctAnchor` pins a comment to a block.** Put `{blockId: "<id>"}` on the first node of a
+  `createComment`'s `contentRich` to anchor it. The id must come from `pageBlocks` — a
+  calculation `statementId` looks similar and passes silently, but anchors to nothing. The
+  highlight only renders once an editor next opens the page, covers the whole block, and is
+  dropped if the block is gone or the discussion is resolved.
+- **`createDiscussion`/`createComment` gotchas**: `workspaceId` is required both as its own
+  argument and again inside the input; `page(){discussions}` returns null, use the
+  top-level `discussions(workspaceId, documentId)` query; a discussion's `documentContent`
+  starting with `review:calctree-ai:` marks a real AI-review row that `deleteDiscussion`
+  refuses to remove (`REVIEW_DISCUSSION_IMMUTABLE`) — close it with
+  `updateDiscussion(isResolved: true)` instead.
+- **Triggering a review**: `POST https://graph.calctree.com/api/ai-review` (same host as
+  GraphQL, not `api.calctree.com` — that domain no longer resolves) with
+  `{workspaceId, pageId, discussionId}`, the `discussionId` a round token created with
+  `documentContent: "review:calctree-ai:pending:<roundId>"`. Streams back SSE ending in a
+  `data-aiReviewVerdict` part. Findings land on a **separate**, server-created discussion,
+  not the round token — each finding comment carries `ctAiReview`, `ctAiSource` and
+  `ctAiSeverity` alongside its `ctAnchor`, none previously documented.
+
 ## 1.3.0
 
 Edit a page by block id instead of rebuilding it. Needs the pages API's `pageBlocks` and

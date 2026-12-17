@@ -1402,3 +1402,152 @@ runs, so the page is unchanged.
   in the fresh read.
 - **Several clients at once**: a fingerprint protects up to the moment the edit reads the
   page. An edit another client makes after that is merged, not refused.
+
+## 17. Review notes: anchoring a comment to a block
+
+A `Discussion` is the comment thread you see in the editor; a `Comment` is one message in it.
+Both exist in the GraphQL schema and are creatable through it, confirmed working against the
+live API (2026-12-17). This is how the in-app AI review attaches its findings to a specific
+block, and the same path works for a human- or script-authored note.
+
+### Creating one
+
+```graphql
+mutation($w: ID!, $i: CreateDiscussionInput!) { createDiscussion(workspaceId: $w, input: $i) { id } }
+mutation($w: ID!, $i: CreateCommentInput!)    { createComment(workspaceId: $w, input: $i) { id } }
+```
+
+Both take `workspaceId` as its own top-level argument **and again inside the input** — easy
+to miss, since most other mutations here take one or the other, not both. Mint the discussion
+and comment ids yourself (nanoid), same as a statement id.
+
+`CreateDiscussionInput` wants `{id, workspaceId, documentId, documentContent}` — `documentId`
+is the **page id**, and `documentContent` is a short free-text label for the thread, not the
+note itself. Leave `isAiGenerated` and `reviewBrief` out: setting `reviewBrief` on a
+discussion you did not get from a real AI review is refused with `REVIEW_BRIEF_REFUSED`
+("Only a CalcTree AI review takes a brief").
+
+The note itself is the first comment, created in a separate call. Passing a `comments` array
+inside `CreateDiscussionInput` is accepted but silently creates nothing — always follow with
+a real `createComment`.
+
+### Anchoring the comment to a block
+
+To pin the comment to a specific block rather than the page as a whole, put a `ctAnchor`
+property on the **first node** of the comment's `contentRich`:
+
+```json
+{
+  "type": "doc",
+  "content": [
+    { "type": "p", "ctAnchor": { "blockId": "<block id>" }, "children": [{ "text": "your note" }] }
+  ]
+}
+```
+
+`<block id>` is the id `pageBlocks` lists (§16) — **not** the calculation's `statementId`.
+They look similar and both pass as a plain string, so a wrong one fails silently: the write
+succeeds, the comment reads back with the `ctAnchor` you sent, and it still anchors to
+nothing, because no block on the page has that id. Confirmed two ways: a real AI review's
+finding anchored to a `pageBlocks` id (`UFe39euMUd`), and a statementId used in its place
+round-tripped through `createComment` with no error at all. Always read `pageBlocks` first
+and use the `id` it returns for the block you mean.
+
+Three real limits, not implementation details to work around:
+
+- **The highlight does not appear until an editor opens the page.** The anchor is applied
+  client-side by the next person with edit access who loads it — there is no server-side
+  render step you can trigger from the API. A script that creates an anchored comment and
+  immediately reads the page back will not see it rendered anywhere yet.
+- **The highlight covers the whole block.** Anchoring to a sub-block text range needs a Yjs
+  relative position, which this path does not produce.
+- **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
+  discussion only once its note is no longer useful to surface.
+
+### Reading discussions back
+
+```graphql
+query($w: ID!, $doc: ID!) { discussions(workspaceId: $w, documentId: $doc) { id documentContent isResolved comments { id contentRich } } }
+```
+
+`documentId` is the page id. `page(workspaceId, id) { discussions }` does **not** work —
+it returns null; discussions are only reachable through the top-level `discussions` query.
+The nested `comments` field on that same query is unreliable immediately after a write (it
+can come back `[]` even though the comment exists) — read a comment directly instead:
+
+```graphql
+query($w: ID!, $d: ID!, $id: ID!) { comment(workspaceId: $w, discussionId: $d, id: $id) { id contentRich } }
+```
+
+### Deleting
+
+`createDiscussion`, `createComment`, `deleteDiscussion` and `deleteComment` all return a bare
+`...Correlation` type (just `id`, same pattern as `deletePage` in §15) — select a subfield or
+the mutation fails GraphQL validation with no indication it's about your selection set.
+`deleteDiscussion` takes `workspaceId`, `documentId` **and** `id` — all three, not just `id`.
+
+A discussion whose `documentContent` starts with `review:calctree-ai:` is a real AI-review
+row and cannot be deleted at all — `deleteDiscussion` refuses with
+`REVIEW_DISCUSSION_IMMUTABLE`. Close it instead with
+`updateDiscussion(workspaceId, documentId, id, input: {isResolved: true})`. Do not create a
+discussion with that prefix yourself outside of an actual review.
+
+### Triggering an AI review
+
+Confirmed end to end against the live API (2026-12-17). Not in GraphQL — it is a REST call
+on the **same host as the GraphQL endpoint**, not a separate domain (there is no
+`api.calctree.com` any more; do not use it, it does not resolve):
+
+```
+POST https://graph.calctree.com/api/ai-review
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"workspaceId": "...", "pageId": "...", "discussionId": "<round discussion id>"}
+```
+
+First create a **round** discussion — this is a trigger token, not where the findings end
+up:
+
+```graphql
+mutation($w: ID!, $i: CreateDiscussionInput!) { createDiscussion(workspaceId: $w, input: $i) { id } }
+```
+```json
+{"id": "<minted id>", "workspaceId": "...", "documentId": "<pageId>",
+ "documentContent": "review:calctree-ai:pending:<roundId>", "comments": []}
+```
+
+`roundId` is any string you mint (a timestamp works). The response streams as
+server-sent events and ends with a `data-aiReviewVerdict` part:
+
+```
+data: {"type":"start","messageId":"..."}
+data: {"type":"data-aiReviewVerdict","data":{"verdict":"approved","summary":"...","findings":1}}
+data: [DONE]
+```
+
+`verdict` is `"approved"` or presumably a fail/needs-work equivalent for a page with real
+issues (only the clean-page case has been seen). Billing follows whichever account's bearer
+token makes this call, same as any other write — it is not necessarily the human reviewer a
+viewer of the result would assume made it.
+
+**Where the findings actually land.** The round discussion you created stays empty —
+`isAiGenerated: false`, no comments ever appear on it. The server creates its **own** new
+discussion per finding, with `isAiGenerated: true`, and `documentContent` set to the anchored
+block's own content (not a label). Each finding's comment carries, alongside the `ctAnchor`
+from the previous section, three fields not documented anywhere else in this schema:
+
+| Field | Seen value | Meaning |
+|---|---|---|
+| `ctAiReview` | the round discussion's id | ties the finding back to the request that produced it |
+| `ctAiSource` | `"judgement"` | basis for the finding — a code/clause citation presumably uses a different value, unconfirmed |
+| `ctAiSeverity` | `"should_fix"` | presumably one of a small enum alongside a blocking and an informational level, unconfirmed |
+
+Read findings with `comments(workspaceId, discussionId)` on the **new** discussion id (found
+via `discussions(workspaceId, documentId)`, filtering for `isAiGenerated: true` ones created
+after your round began), not on the round discussion you created.
+
+Unconfirmed: whether a page with a real correctness problem comes back with a different
+`verdict`, what `ctAiSource` values exist besides `"judgement"`, and whether the UI freezing
+the page during a review (skipped entirely by this API-only path) has any effect other than
+preventing concurrent edits.
