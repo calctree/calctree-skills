@@ -16,9 +16,9 @@ Fixes the anchored-comment example shipped in 1.4.0, which never showed on the p
   only reads `ctAnchor` from the first element of an array, so a comment sent that way is never
   shown. Send `[{ "type": "p", "ctAnchor": {...}, "children": [...] }]`,
   the same shape the AI review writes.
-- **Anchor to calculation blocks only.** A `blockId` anchor shows as a comment count beside a
-  calculation block. On a prose paragraph it is applied but nothing is shown, so 1.4.0's "the
-  highlight covers the whole block" was wrong for text.
+- **A block anchor shows as a comment count beside the block, not a highlight.** 1.4.0 said the
+  highlight covers the whole block; the text is not highlighted at all. The count can stay
+  hidden after the anchor is first applied, until the page is reloaded or the block clicked.
 - **The anchor is applied by the next person with edit access who opens the page**, for your
   comments exactly as for the AI review's. A Viewer opening it does not apply it.
 - **List a discussion's comments with the top-level `comments` query.** The nested `comments`

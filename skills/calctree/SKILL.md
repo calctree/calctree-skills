@@ -1433,10 +1433,9 @@ a real `createComment`.
 
 ### Anchoring the comment to a block
 
-To pin the comment to a specific **calculation block** rather than the page as a whole, put
-a `ctAnchor` property on the **first node** of the comment's `contentRich`. (On a prose
-paragraph the anchor is applied but nothing is shown; see the limits below.) `contentRich` is
-a bare array of nodes, the same shape the AI review writes:
+To pin the comment to a specific block rather than the page as a whole, put a `ctAnchor`
+property on the **first node** of the comment's `contentRich`. `contentRich` is a bare
+array of nodes, the same shape the AI review writes:
 
 ```json
 [
@@ -1469,12 +1468,12 @@ Three real limits, not implementation details to work around:
   applied, the block's `pageBlocks` fingerprint changes, which is how a script can tell it
   happened. It is applied once per discussion: if an editor later removes it, it does not
   come back.
-- **It only shows on a calculation block.** A `blockId` anchor marks the block as a whole. On
-  a calculation block that shows as a comment count beside the block (confirmed on a live
-  page; it appeared once the block was clicked). On a prose paragraph the anchor is applied
-  but nothing is drawn, no highlight and no count, because comments on text are drawn on the
-  text itself, which needs a Yjs relative-position anchor this path does not produce. The AI
-  review only anchors by `blockId` to blocks with no text, for the same reason.
+- **It shows as a comment count beside the block, not as a highlight.** A `blockId` anchor
+  marks the block as a whole, so the editor shows a comment count beside it; the text inside
+  is not highlighted, because that needs a Yjs relative-position anchor this path does not
+  produce. Confirmed on a live page for an equation block. In current app versions the count
+  can stay hidden after the anchor is first applied, until the page is reloaded or the block
+  is clicked; a fix for that is in progress.
 - **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
   discussion only once its note is no longer useful to surface.
 
