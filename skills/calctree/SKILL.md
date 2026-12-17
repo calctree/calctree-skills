@@ -1445,9 +1445,13 @@ property on the **first node** of the comment's `contentRich`:
 }
 ```
 
-`<block id>` is the same id `pageBlocks` lists and `editPageBlocks` targets (§16) — a
-calculation statement's `statementId` works directly. This round-trips exactly as written:
-read the comment back and `contentRich` carries the same `ctAnchor`.
+`<block id>` is the id `pageBlocks` lists (§16) — **not** the calculation's `statementId`.
+They look similar and both pass as a plain string, so a wrong one fails silently: the write
+succeeds, the comment reads back with the `ctAnchor` you sent, and it still anchors to
+nothing, because no block on the page has that id. Confirmed two ways: a real AI review's
+finding anchored to a `pageBlocks` id (`UFe39euMUd`), and a statementId used in its place
+round-tripped through `createComment` with no error at all. Always read `pageBlocks` first
+and use the `id` it returns for the block you mean.
 
 Three real limits, not implementation details to work around:
 
@@ -1488,11 +1492,62 @@ row and cannot be deleted at all — `deleteDiscussion` refuses with
 `updateDiscussion(workspaceId, documentId, id, input: {isResolved: true})`. Do not create a
 discussion with that prefix yourself outside of an actual review.
 
-### Still unconfirmed
+### Triggering an AI review
 
-Starting the AI-powered review itself is not in GraphQL — it is believed to be a REST call
-to the AI service (`POST /api/ai-review` with `{workspaceId, pageId, discussionId}`, the
-`discussionId` pointing at a `review:calctree-ai:pending:<roundId>` row, streamed back as
-server-sent events ending in a `data-aiReviewVerdict` part). This is unverified: the host it
-runs on did not resolve from the environment this was checked from. Confirm the host before
-relying on it.
+Confirmed end to end against the live API (2026-12-17). Not in GraphQL — it is a REST call
+on the **same host as the GraphQL endpoint**, not a separate domain (there is no
+`api.calctree.com` any more; do not use it, it does not resolve):
+
+```
+POST https://graph.calctree.com/api/ai-review
+Authorization: Bearer <token>
+Content-Type: application/json
+
+{"workspaceId": "...", "pageId": "...", "discussionId": "<round discussion id>"}
+```
+
+First create a **round** discussion — this is a trigger token, not where the findings end
+up:
+
+```graphql
+mutation($w: ID!, $i: CreateDiscussionInput!) { createDiscussion(workspaceId: $w, input: $i) { id } }
+```
+```json
+{"id": "<minted id>", "workspaceId": "...", "documentId": "<pageId>",
+ "documentContent": "review:calctree-ai:pending:<roundId>", "comments": []}
+```
+
+`roundId` is any string you mint (a timestamp works). The response streams as
+server-sent events and ends with a `data-aiReviewVerdict` part:
+
+```
+data: {"type":"start","messageId":"..."}
+data: {"type":"data-aiReviewVerdict","data":{"verdict":"approved","summary":"...","findings":1}}
+data: [DONE]
+```
+
+`verdict` is `"approved"` or presumably a fail/needs-work equivalent for a page with real
+issues (only the clean-page case has been seen). Billing follows whichever account's bearer
+token makes this call, same as any other write — it is not necessarily the human reviewer a
+viewer of the result would assume made it.
+
+**Where the findings actually land.** The round discussion you created stays empty —
+`isAiGenerated: false`, no comments ever appear on it. The server creates its **own** new
+discussion per finding, with `isAiGenerated: true`, and `documentContent` set to the anchored
+block's own content (not a label). Each finding's comment carries, alongside the `ctAnchor`
+from the previous section, three fields not documented anywhere else in this schema:
+
+| Field | Seen value | Meaning |
+|---|---|---|
+| `ctAiReview` | the round discussion's id | ties the finding back to the request that produced it |
+| `ctAiSource` | `"judgement"` | basis for the finding — a code/clause citation presumably uses a different value, unconfirmed |
+| `ctAiSeverity` | `"should_fix"` | presumably one of a small enum alongside a blocking and an informational level, unconfirmed |
+
+Read findings with `comments(workspaceId, discussionId)` on the **new** discussion id (found
+via `discussions(workspaceId, documentId)`, filtering for `isAiGenerated: true` ones created
+after your round began), not on the round discussion you created.
+
+Unconfirmed: whether a page with a real correctness problem comes back with a different
+`verdict`, what `ctAiSource` values exist besides `"judgement"`, and whether the UI freezing
+the page during a review (skipped entirely by this API-only path) has any effect other than
+preventing concurrent edits.
