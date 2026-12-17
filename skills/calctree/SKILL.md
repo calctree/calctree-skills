@@ -1455,10 +1455,16 @@ and use the `id` it returns for the block you mean.
 
 Three real limits, not implementation details to work around:
 
-- **The highlight does not appear until an editor opens the page.** The anchor is applied
-  client-side by the next person with edit access who loads it — there is no server-side
-  render step you can trigger from the API. A script that creates an anchored comment and
-  immediately reads the page back will not see it rendered anywhere yet.
+- **Whether the highlight ever appears at all is unconfirmed for a manually-created comment.**
+  Tech's description is that the anchor is applied client-side by the next person with edit
+  access who opens the page. That held for a finding created by a real AI review. It did
+  **not** hold on a live page a human then opened repeatedly: two comments created exactly
+  this way (correct `ctAnchor`, confirmed unresolved and correctly stored via `discussions`/
+  `comments`) rendered no highlight, no comment card and no review lock at all. The
+  difference may be that the AI-review path writes to the live document some other way (a
+  Yjs update, not just the `Comment` row) that a bare `createComment` never touches — this is
+  a guess, not a finding. Reported to tech; treat "it will render" as unconfirmed for anything
+  other than a real AI-review finding until that's resolved.
 - **The highlight covers the whole block.** Anchoring to a sub-block text range needs a Yjs
   relative position, which this path does not produce.
 - **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
