@@ -7,6 +7,22 @@ Get the latest zip from
 [releases/latest/download/calctree.zip](https://github.com/calctree/calctree-skills/releases/latest/download/calctree.zip).
 In Claude Code, run `/plugin marketplace update calctree`.
 
+## 1.4.1
+
+Fixes the anchored-comment example shipped in 1.4.0, which never showed on the page.
+
+- **`contentRich` is a bare array of nodes.** 1.4.0 showed it wrapped as
+  `{ "type": "doc", "content": [...] }`. The API accepts and stores that shape, but the editor
+  only reads `ctAnchor` from the first element of an array, so a comment sent that way is never
+  shown. Send `[{ "type": "p", "ctAnchor": {...}, "children": [...] }]`,
+  the same shape the AI review writes.
+- **A block anchor shows as a comment count beside the block, not a highlight.** 1.4.0 said the
+  highlight covers the whole block; the text is not highlighted at all.
+- **The anchor is applied by the next person with edit access who opens the page**, for your
+  comments exactly as for the AI review's. A Viewer opening it does not apply it.
+- **List a discussion's comments with the top-level `comments` query.** The nested `comments`
+  field on `discussions` can return `[]` long after the write, not just immediately after it.
+
 ## 1.4.0
 
 Attach a review-note comment to a specific block, and trigger CalcTree's AI review itself,
