@@ -1471,9 +1471,8 @@ Three real limits, not implementation details to work around:
 - **It shows as a comment count beside the block, not as a highlight.** A `blockId` anchor
   marks the block as a whole, so the editor shows a comment count beside it; the text inside
   is not highlighted, because that needs a Yjs relative-position anchor this path does not
-  produce. Confirmed on a live page for an equation block. In current app versions the count
-  can stay hidden after the anchor is first applied, until the page is reloaded or the block
-  is clicked; a fix for that is in progress.
+  produce. Confirmed on a live page for a paragraph and an equation block: the count shows
+  as soon as the anchor is applied, with no reload or click.
 - **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
   discussion only once its note is no longer useful to surface.
 
