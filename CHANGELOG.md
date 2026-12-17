@@ -13,11 +13,14 @@ Fixes the anchored-comment example shipped in 1.4.0, which never showed on the p
 
 - **`contentRich` is a bare array of nodes.** 1.4.0 showed it wrapped as
   `{ "type": "doc", "content": [...] }`. The API accepts and stores that shape, but the editor
-  only reads `ctAnchor` from the first element of an array, so a comment sent that way gets no
-  highlight and no comment card. Send `[{ "type": "p", "ctAnchor": {...}, "children": [...] }]`,
+  only reads `ctAnchor` from the first element of an array, so a comment sent that way is never
+  shown. Send `[{ "type": "p", "ctAnchor": {...}, "children": [...] }]`,
   the same shape the AI review writes.
-- **The highlight is added by the next person with edit access who opens the page**, for your
-  comments exactly as for the AI review's. A Viewer opening it does not add it.
+- **Anchor to calculation blocks only.** A `blockId` anchor shows as a comment count beside a
+  calculation block. On a prose paragraph it is applied but nothing is shown, so 1.4.0's "the
+  highlight covers the whole block" was wrong for text.
+- **The anchor is applied by the next person with edit access who opens the page**, for your
+  comments exactly as for the AI review's. A Viewer opening it does not apply it.
 - **List a discussion's comments with the top-level `comments` query.** The nested `comments`
   field on `discussions` can return `[]` long after the write, not just immediately after it.
 

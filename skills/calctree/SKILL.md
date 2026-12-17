@@ -1433,9 +1433,10 @@ a real `createComment`.
 
 ### Anchoring the comment to a block
 
-To pin the comment to a specific block rather than the page as a whole, put a `ctAnchor`
-property on the **first node** of the comment's `contentRich`. `contentRich` is a bare
-array of nodes, the same shape the AI review writes:
+To pin the comment to a specific **calculation block** rather than the page as a whole, put
+a `ctAnchor` property on the **first node** of the comment's `contentRich`. (On a prose
+paragraph the anchor is applied but nothing is shown; see the limits below.) `contentRich` is
+a bare array of nodes, the same shape the AI review writes:
 
 ```json
 [
@@ -1445,9 +1446,10 @@ array of nodes, the same shape the AI review writes:
 
 Do **not** wrap it as `{ "type": "doc", "content": [...] }`. The API accepts that, stores it,
 and reads it back with your `ctAnchor` intact, but the editor only looks for the anchor on the
-first element of an array, so the comment never gets a highlight or a comment card. Confirmed
-on a live page: two comments sent in the wrapped shape, each with a valid `pageBlocks` id,
-showed nothing at all after the page was opened repeatedly.
+first element of an array, so the anchor is never applied and the comment never shows on the
+page. Confirmed on a live page: comments sent in the wrapped shape, each with a valid
+`pageBlocks` id, were never applied however often the page was opened, while the same comment
+as a bare array was applied the first time an editor opened it.
 
 `<block id>` is the id `pageBlocks` lists (§16) — **not** the calculation's `statementId`.
 They look similar and both pass as a plain string, so a wrong one fails silently: the write
@@ -1459,15 +1461,20 @@ and use the `id` it returns for the block you mean.
 
 Three real limits, not implementation details to work around:
 
-- **The highlight does not appear until someone with edit access opens the page.** The API
-  only stores the comment; the editor of the next person who can edit the page reads
-  `ctAnchor` and adds the highlight, exactly as it does for an AI review's findings. A
-  Viewer opening the page does not trigger it, and there is no server-side step you can call.
-  A script that creates an anchored comment and immediately reads the page back will not see
-  it rendered anywhere yet. The highlight is added once per discussion: if an editor later
-  removes it, it does not come back.
-- **The highlight covers the whole block.** Anchoring to a sub-block text range needs a Yjs
-  relative position, which this path does not produce.
+- **Nothing shows until someone with edit access opens the page.** The API only stores the
+  comment; the editor of the next person who can edit the page reads `ctAnchor` and applies
+  it, exactly as it does for an AI review's findings. A Viewer opening the page does not
+  trigger it, and there is no server-side step you can call. A script that creates an
+  anchored comment and immediately reads the page back will not see it anywhere yet. Once
+  applied, the block's `pageBlocks` fingerprint changes, which is how a script can tell it
+  happened. It is applied once per discussion: if an editor later removes it, it does not
+  come back.
+- **It only shows on a calculation block.** A `blockId` anchor marks the block as a whole. On
+  a calculation block that shows as a comment count beside the block (confirmed on a live
+  page; it appeared once the block was clicked). On a prose paragraph the anchor is applied
+  but nothing is drawn, no highlight and no count, because comments on text are drawn on the
+  text itself, which needs a Yjs relative-position anchor this path does not produce. The AI
+  review only anchors by `blockId` to blocks with no text, for the same reason.
 - **The anchor is dropped if the block is gone, or the discussion is resolved.** Resolve a
   discussion only once its note is no longer useful to surface.
 
